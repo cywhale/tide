@@ -97,10 +97,10 @@ Operator details, rollback commands, and their verification status live in
 `dev_tpxo10/DEPLOYMENT_VM24.md`; host-level Dask TLS operations live in the
 VM24 runbook `/home/odbadmin/python/conf/DASK_TLS_RUNBOOK.md`.
 
-The production runtime is designated v0.3.3 / API v1.1.0. The Tide
-Dask-client-removal change (PR #11) was deployed on 2026-11-09; Tide no longer
-connects to the shared Dask scheduler. The v0.3.2 release was the previous
-tagged version. Never modify the release directory before the applicable
+The production runtime is v0.3.4 / API v1.1.0, deployed on 2026-12-28
+(PR #15: `jsonsrc` takes inline JSON only). The previous version, v0.3.3
+(PR #11), was deployed on 2026-11-09; since then Tide no longer connects to
+the shared Dask scheduler. Never modify the release directory before the applicable
 canary passes. Deployments write only runtime manifest files, each staged
 outside the release directory, verified
 by hash, and swapped in with its own atomic rename (Gunicorn runs with

@@ -56,8 +56,8 @@ recorded in `TESTING.md` and `STAGE3_G3_CLOSEOUT.md`:
 - G3 runtime migration, performance warm/cold, T-D2 prediction golden, and
   NOAA T-F observation gate.
 
-VM24 production now runs v0.3.3 / API v1.1.0 with TPXO10-atlas-v2; the Tide
-Dask-client removal was deployed on 2026-11-09. This directory remains the
+VM24 production now runs v0.3.4 / API v1.1.0 with TPXO10-atlas-v2, deployed
+on 2026-12-28. This directory remains the
 conversion, validation, and evidence workspace, not the production runtime.
 Current host procedures and deployment records are in
 `dev_tpxo10/DEPLOYMENT_VM24.md`; `STAGE3_G3_CLOSEOUT.md` is the historical
