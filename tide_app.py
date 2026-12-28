@@ -9,8 +9,6 @@ from fastapi.responses import JSONResponse, ORJSONResponse
 from fastapi.encoders import jsonable_encoder
 from contextlib import asynccontextmanager
 from typing import Optional
-import requests
-import json
 from datetime import datetime, timedelta
 from src.model_utils import get_tide_time, get_tide_series, get_tide_map
 import src.config as config
@@ -407,6 +405,10 @@ def numarr_query_validator(qry):
             return ("Format Error")
 
 
+# Fixed body for every rejected jsonsrc: it never echoes the input.
+JSONSRC_ERROR = {"Error": "Invalid jsonsrc. Expected inline JSON with longitude and latitude arrays."}
+
+
 #def custom_encoder(obj):
 #    if isinstance(obj, np.ndarray):
 #        return obj.tolist()  # Convert NumPy arrays to Python lists
@@ -639,8 +641,7 @@ async def get_tide_const(
         json_schema_extra=_query_example("amp,ph")),
     jsonsrc: Optional[str] = Query(
         None,
-        description='Optional. A valid URL for JSON source or a JSON string that contains longitude and latitude keys with values in array.\n' +
-                    'Example: {"longitude":[122.36,122.47,122.56,122.66],"latitude":[25.02,24.82,24.72,24.62]}')
+        description="Currently not accepted: any non-empty value returns HTTP 400. Use lon/lat.")
 ):
     """
     Query harmonic constituents from the TPXO global tide model (TPXO10-atlas-v2 by default) by longitude/latitude.
@@ -648,40 +649,18 @@ async def get_tide_const(
     #### Usage
     * `/api/tide/const?lon=-157.86453,-70.9137&lat=21.303333,41.6212&constituent=m2,k1&complex=amp,ph&append=z,u,v&mode=row`
     """
-    try:
-        if jsonsrc:
-            # Validate it's a URL
-            try:
-                json_resp = requests.get(jsonsrc)
-                json_resp.raise_for_status()
-                json_obj = json_resp.json()
-            except:  # noqa: E722
-                try:
-                    json_obj = json.loads(jsonsrc)
-                except:  # noqa: E722
-                    raise ValueError("Input jsonsrc must be a valid URL or a JSON string.")
+    if jsonsrc:
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content=JSONSRC_ERROR)
+    elif lon and lat:
+        loni = numarr_query_validator(lon)
+        lati = numarr_query_validator(lat)
 
-            # Validate the JSON has 'longitude' and 'latitude' keys
-            # LonLat(**json_obj)
-            loni = np.array(json_obj['longitude'])
-            lati = np.array(json_obj['latitude'])
-        else:
-            if lon and lat:
-                loni = numarr_query_validator(lon)
-                lati = numarr_query_validator(lat)
-
-                if isinstance(loni, str) or isinstance(lati, str):
-                    return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST,
-                                        content=jsonable_encoder({"Error": "Check your input format should be comma-separated values"}))
-            else:
-                raise ValueError("Both 'lon' and 'lat' parameters must be provided, otherwise use 'jsonsrc' as input")
-
-    except (ValueError, json.JSONDecodeError) as e:
+        if isinstance(loni, str) or isinstance(lati, str):
+            return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST,
+                                content=jsonable_encoder({"Error": "Check your input format should be comma-separated values"}))
+    else:
         return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST,
-                            content={"Error": str(e)})
-    except requests.HTTPError as e:
-        return JSONResponse(status_code=e.response.status_code,
-                            content={"Error": str(e)})
+                            content={"Error": "Both 'lon' and 'lat' parameters must be provided, otherwise use 'jsonsrc' as input"})
 
     if len(loni) != len(lati):
         # config.dz.close()
