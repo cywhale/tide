@@ -1,16 +1,16 @@
+import json
+import math
 import xarray as xr
 import pandas as pd
 import numpy as np
 import polars as pl
-from fastapi import FastAPI, status, Query, HTTPException
+from fastapi import FastAPI, status, Query, HTTPException, Request
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, ORJSONResponse
 from fastapi.encoders import jsonable_encoder
 from contextlib import asynccontextmanager
 from typing import Optional
-import requests
-import json
 from datetime import datetime, timedelta
 from src.model_utils import get_tide_time, get_tide_series, get_tide_map
 import src.config as config
@@ -407,6 +407,58 @@ def numarr_query_validator(qry):
             return ("Format Error")
 
 
+# Fixed body for every rejected jsonsrc: it never echoes the input.
+JSONSRC_ERROR = {"Error": "Invalid jsonsrc. Expected inline JSON with longitude and latitude arrays."}
+JSONSRC_MAX_BYTES = 8192    # UTF-8 bytes, after URL decoding
+JSONSRC_MAX_POINTS = 256
+
+
+def _json_object(pairs):
+    keys = [key for key, _ in pairs]
+    if keys.count("longitude") > 1 or keys.count("latitude") > 1:
+        raise ValueError("ambiguous coordinates")
+    return dict(pairs)
+
+
+def _json_constant(name):
+    raise ValueError(f"{name} is not JSON")
+
+
+def _finite_floats(values):
+    out = []
+    for value in values:
+        if type(value) not in (int, float):     # bool is an int subclass
+            raise ValueError("coordinate is not a number")
+        try:
+            value = float(value)
+        except OverflowError:
+            raise ValueError("coordinate is out of range") from None
+        if not math.isfinite(value):            # e.g. 1e400
+            raise ValueError("coordinate is not finite")
+        out.append(value)
+    return np.array(out)
+
+
+def parse_jsonsrc(text: str):
+    """(lon, lat) float arrays in degrees from an inline JSON object with
+    equal-length `longitude` and `latitude` arrays; other keys are ignored.
+    Raises ValueError for anything else. Never fetches: a URL is not JSON."""
+    if len(text.encode("utf-8")) > JSONSRC_MAX_BYTES:
+        raise ValueError("too long")
+    try:
+        obj = json.loads(text, object_pairs_hook=_json_object, parse_constant=_json_constant)
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
+    if not isinstance(obj, dict):
+        raise ValueError("not an object")
+    lon, lat = obj.get("longitude"), obj.get("latitude")
+    if not (isinstance(lon, list) and isinstance(lat, list)):
+        raise ValueError("longitude and latitude must be arrays")
+    if not 0 < len(lon) == len(lat) <= JSONSRC_MAX_POINTS:
+        raise ValueError("bad number of points")
+    return _finite_floats(lon), _finite_floats(lat)
+
+
 #def custom_encoder(obj):
 #    if isinstance(obj, np.ndarray):
 #        return obj.tolist()  # Convert NumPy arrays to Python lists
@@ -612,6 +664,7 @@ def get_constituent(adapter, dsub, lon, lat, vars=['amp', 'ph'],
 
 @app.get("/api/tide/const", tags=["Tide"], summary="Get harmonic constituents of the TPXO model")
 async def get_tide_const(
+    request: Request,
     lon: Optional[str] = Query(
             None,
             description="comma-separated longitude values. One of lon/lat and jsonsrc should be specified as longitude/latitude input.",
@@ -639,7 +692,8 @@ async def get_tide_const(
         json_schema_extra=_query_example("amp,ph")),
     jsonsrc: Optional[str] = Query(
         None,
-        description='Optional. A valid URL for JSON source or a JSON string that contains longitude and latitude keys with values in array.\n' +
+        description='Optional. Inline JSON object with `longitude` and `latitude` arrays of equal length, used instead of lon/lat when given. ' +
+                    'At most 256 points and 8192 bytes after URL decoding. A URL is not accepted: pass the JSON content itself.\n' +
                     'Example: {"longitude":[122.36,122.47,122.56,122.66],"latitude":[25.02,24.82,24.72,24.62]}')
 ):
     """
@@ -648,40 +702,24 @@ async def get_tide_const(
     #### Usage
     * `/api/tide/const?lon=-157.86453,-70.9137&lat=21.303333,41.6212&constituent=m2,k1&complex=amp,ph&append=z,u,v&mode=row`
     """
-    try:
-        if jsonsrc:
-            # Validate it's a URL
-            try:
-                json_resp = requests.get(jsonsrc)
-                json_resp.raise_for_status()
-                json_obj = json_resp.json()
-            except:  # noqa: E722
-                try:
-                    json_obj = json.loads(jsonsrc)
-                except:  # noqa: E722
-                    raise ValueError("Input jsonsrc must be a valid URL or a JSON string.")
+    if len(request.query_params.getlist("jsonsrc")) > 1:
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content=JSONSRC_ERROR)
 
-            # Validate the JSON has 'longitude' and 'latitude' keys
-            # LonLat(**json_obj)
-            loni = np.array(json_obj['longitude'])
-            lati = np.array(json_obj['latitude'])
-        else:
-            if lon and lat:
-                loni = numarr_query_validator(lon)
-                lati = numarr_query_validator(lat)
+    if jsonsrc:
+        try:
+            loni, lati = parse_jsonsrc(jsonsrc)
+        except ValueError:
+            return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content=JSONSRC_ERROR)
+    elif lon and lat:
+        loni = numarr_query_validator(lon)
+        lati = numarr_query_validator(lat)
 
-                if isinstance(loni, str) or isinstance(lati, str):
-                    return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST,
-                                        content=jsonable_encoder({"Error": "Check your input format should be comma-separated values"}))
-            else:
-                raise ValueError("Both 'lon' and 'lat' parameters must be provided, otherwise use 'jsonsrc' as input")
-
-    except (ValueError, json.JSONDecodeError) as e:
+        if isinstance(loni, str) or isinstance(lati, str):
+            return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST,
+                                content=jsonable_encoder({"Error": "Check your input format should be comma-separated values"}))
+    else:
         return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST,
-                            content={"Error": str(e)})
-    except requests.HTTPError as e:
-        return JSONResponse(status_code=e.response.status_code,
-                            content={"Error": str(e)})
+                            content={"Error": "Both 'lon' and 'lat' parameters must be provided, otherwise use 'jsonsrc' as input"})
 
     if len(loni) != len(lati):
         # config.dz.close()

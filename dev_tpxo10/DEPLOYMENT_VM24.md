@@ -13,6 +13,8 @@ plus a hot patch of two Tide files). API version: v1.1.0.
   `f9c1e47f14f3048a5a04d117c4cb8c05943bc5f8`): deployed to production on
   2026-11-09. See "Tide Dask-client removal rollout" and the deployment
   evidence. The API version remains v1.1.0.
+- v0.3.4 / API v1.1.0 (`jsonsrc` without remote URLs): prepared, not yet
+  deployed. See "v0.3.4 rollout".
 - Shared py311 maintenance, 2026-11-03: Zarr aligned from 2.18.6 to 2.18.7,
   and no other package changed. This was not a release and not a runtime
   deployment; see "Py311 Zarr alignment".
@@ -406,6 +408,250 @@ matched the commit. No service was stopped, started, or restarted, and no
 
   See "MHW facts for the maintenance" and "MHW restart and post-restart
   smoke".
+
+## v0.3.4 rollout: jsonsrc without remote URLs (not yet deployed)
+
+v0.3.4 removes remote URL input from `/api/tide/const` `jsonsrc`; the API
+version stays v1.1.0. Only `tide_app.py` changes. The other two manifest
+files are identical to v0.3.3, and `conf/replace_runtime_files.sh` is used
+as it is. Every step below needs the owner's authorization for this rollout.
+
+Two versions are prepared, tested, and kept ready before production changes:
+
+| Version | Commit | `jsonsrc` |
+|---|---|---|
+| fixed | the merge commit of the v0.3.4 PR | validated inline JSON |
+| contained | `f3243d7e261d4e6d2b4c2c55eb427726ef7c8166` | every non-empty value gets HTTP 400 |
+
+The contained version is the recovery source. Merge the PR with a merge
+commit, never a squash or rebase, so that this commit stays reachable.
+
+### Setup
+
+Transfer `main` as a git bundle, as in earlier rollouts, and check it out
+detached at `$SRC`. Run everything in one bash shell on VM24; if it is lost,
+run both setup blocks again.
+
+```bash
+SHA=${SHA:?set SHA to the full merge commit of the v0.3.4 PR}
+SAFE_SHA=f3243d7e261d4e6d2b4c2c55eb427726ef7c8166
+OLD_SHA=8821cc51162de71b9f1ab75ce67ba716bfdb8311    # v0.3.3
+HOST=eco.odb.ntu.edu.tw
+REL=/home/odbadmin/python/tide_tpxo10_atlas_v2
+SRC=/home/odbadmin/tmp/tide-v034-$SHA
+SAFE_SRC=/home/odbadmin/tmp/tide-v034-contained-$SAFE_SHA
+
+[ "$(git -C "$SRC" rev-parse HEAD)" = "$SHA" ] \
+  && [ -z "$(git -C "$SRC" status --porcelain)" ] \
+  && git -C "$SRC" merge-base --is-ancestor "$SAFE_SHA" "$SHA" \
+  && { [ -d "$SAFE_SRC" ] || git -C "$SRC" worktree add --detach "$SAFE_SRC" "$SAFE_SHA"; } \
+  && [ "$(git -C "$SAFE_SRC" rev-parse HEAD)" = "$SAFE_SHA" ] \
+  && [ -z "$(git -C "$SAFE_SRC" status --porcelain)" ] \
+  && echo "OK sources: fixed $SHA, contained $SAFE_SHA"
+```
+
+```bash
+# These functions check every step explicitly: bash ignores set -e inside a
+# function called from an && list, as these are.
+#
+# sha256_of COMMAND [ARGUMENTS]: sha256 of the command's output. Fails unless
+# the command and sha256sum both succeed and the result is 64 hex digits.
+sha256_of() {
+  local sum
+  sum=$(set -o pipefail; "$@" | sha256sum) || return 1
+  sum=${sum%% *}
+  [[ $sum =~ ^[0-9a-f]{64}$ ]] || return 1
+  echo "$sum"
+}
+
+# runtime_state v0.3.3|fixed|contained: every manifest file must be that
+# version, by hash. runtime_state known: diagnosis only; every file must be
+# one of the three. Read-only. A missing or UNKNOWN file, or a hash that
+# cannot be computed, always fails.
+runtime_state() (
+  set -uo pipefail
+  want=${1:-} bad=0
+  stop() { echo "FAIL runtime_state: $*" >&2; exit 1; }
+  case "$want" in
+    v0.3.3|fixed|contained|known) ;;
+    *) stop "say which version to expect: v0.3.3, fixed, contained, or known" ;;
+  esac
+  for f in conf/start_app.sh tide_app.py src/dask_client_manager.py; do
+    fixed=$(sha256_of git -C "$SRC" show "$SHA:$f") || stop "cannot hash $f at $SHA"
+    contained=$(sha256_of git -C "$SRC" show "$SAFE_SHA:$f") || stop "cannot hash $f at $SAFE_SHA"
+    old=$(sha256_of git -C "$SRC" show "$OLD_SHA:$f") || stop "cannot hash $f at $OLD_SHA"
+    have=missing is=""
+    if [ -e "$REL/$f" ]; then
+      have=$(sha256_of cat "$REL/$f") || stop "cannot hash $REL/$f"
+      if [ "$have" = "$fixed" ]; then is="$is fixed"; fi
+      if [ "$have" = "$contained" ]; then is="$is contained"; fi
+      if [ "$have" = "$old" ]; then is="$is v0.3.3"; fi
+    fi
+    echo "$f $have =${is:- UNKNOWN}"
+    if [ "$want" = known ]; then [ -n "$is" ] || bad=1
+    else [[ "$is " == *" $want "* ]] || bad=1; fi
+  done
+  [ "$bad" = 0 ] || stop "not every manifest file is $want"
+  echo "OK runtime_state: $want"
+)
+
+# const_checks PORT fixed|contained: normal queries, jsonsrc, and OpenAPI over
+# verified HTTPS. It sends no URL in jsonsrc.
+const_checks() (
+  set -uo pipefail
+  port=$1 version=$2
+  out=$(mktemp -d /home/odbadmin/tmp/tide-v034-checks.XXXXXX) || exit 1
+  fail() { echo "FAIL const_checks $port $version: $*; bodies in $out" >&2; exit 1; }
+  get() {   # get FILE STATUS PATH [curl query arguments]
+    local file=$1 want=$2 path=$3 code
+    shift 3
+    code=$(curl -sS --max-time 60 --resolve "$HOST:$port:127.0.0.1" -G "$@" \
+             -o "$out/$file" -w '%{http_code}' "https://$HOST:$port$path") \
+      || fail "$file: curl failed"
+    [ "$code" = "$want" ] || fail "$file: HTTP $code, expected $want"
+  }
+  opts=(-d constituent=m2,k1 -d append=z,u,v -d mode=row)
+  inline='{"longitude":[122.36,122.47],"latitude":[25.02,24.82]}'
+  error='{"Error":"Invalid jsonsrc. Expected inline JSON with longitude and latitude arrays."}'
+
+  get tide 200 /api/tide -d lon0=122.36 -d lat0=25.02 -d start=2023-07-25 -d end=2023-07-26
+  grep -q '"z":\[' "$out/tide" || fail "tide: no data"
+  get lonlat 200 /api/tide/const "${opts[@]}" -d lon=122.36,122.47 -d lat=25.02,24.82
+  grep -q '"m2_amp"' "$out/lonlat" || fail "lonlat: no data"
+  get null 400 /api/tide/const -d jsonsrc=null
+  [ "$(cat "$out/null")" = "$error" ] || fail "null: unexpected body"
+  case "$version" in
+    fixed)
+      get inline 200 /api/tide/const "${opts[@]}" --data-urlencode "jsonsrc=$inline"
+      cmp "$out/inline" "$out/lonlat" || fail "inline differs from lon/lat" ;;
+    contained)
+      get inline 400 /api/tide/const "${opts[@]}" --data-urlencode "jsonsrc=$inline"
+      [ "$(cat "$out/inline")" = "$error" ] || fail "inline: unexpected body" ;;
+    *) fail "version must be fixed or contained" ;;
+  esac
+  get openapi 200 /api/swagger/tide/openapi.json
+  grep -q '"/api/tide/const"' "$out/openapi" || fail "openapi: not the Tide schema"
+  if grep -q 'valid URL' "$out/openapi"; then fail "openapi still offers URL input"; fi
+  echo "OK const_checks: port $port serves the $version version"
+)
+```
+
+### Before production
+
+1. Take a fresh read-only baseline: PM2 daemon, PIDs and restart counts of
+   all PM2 apps, the 15 runtime-file hashes, port 8041 free, certificate
+   expiry. `runtime_state v0.3.3` must print its `OK` line.
+2. Run the complete suite with VM24 py311 in both checkouts, with the store
+   symlinks used in earlier rollouts, and record commit, counts, and exit
+   code. It includes the offline proof that `jsonsrc` makes no network
+   attempt. Install nothing.
+3. Run the canary twice, first with `VERSION=contained`, then with
+   `VERSION=fixed`. The version selects the checkout and the commit it must
+   be at. It uses no PM2 and no `--reload`.
+
+```bash
+CANARY_PID=$(
+  set -uo pipefail
+  stop() { echo "FAIL canary: $*" >&2; exit 1; }
+  case "${VERSION:-}" in
+    (contained) src=$SAFE_SRC sha=$SAFE_SHA ;;
+    (fixed) src=$SRC sha=$SHA ;;
+    (*) stop "set VERSION to contained or fixed" ;;
+  esac
+  src=$(cd "$src" && pwd -P) && rel=$(cd "$REL" && pwd -P) || stop "missing directory"
+  case "$src/" in ("$rel"/*) stop "$src is the production release" ;; esac
+  head=$(git -C "$src" rev-parse HEAD) || stop "$src is not a checkout"
+  [ "$head" = "$sha" ] || stop "$src is at $head, not $sha"
+  git -C "$src" diff --quiet HEAD -- || stop "$src has changed tracked files"
+  export TIDE_ZARR_PATH=$REL/data/tpxo10.zarr
+  for f in "${LE_PRIVKEY:-}" "${LE_FULLCHAIN:-}" "$TIDE_ZARR_PATH"; do
+    [[ $f = /* ]] || stop "set LE_PRIVKEY and LE_FULLCHAIN to absolute paths"
+    [ -r "$f" ] || stop "not readable: $f"
+  done
+  LOG=$(mktemp /home/odbadmin/tmp/tide-v034-canary.XXXXXX) || stop "no log file"
+  echo "canary log $LOG" >&2
+  /home/odbadmin/.pyenv/versions/py311/bin/gunicorn tide_app:app \
+    --chdir "$src" -w 1 \
+    --worker-class uvicorn.workers.UvicornWorker -b 127.0.0.1:8041 \
+    --timeout 180 --keyfile "$LE_PRIVKEY" --certfile "$LE_FULLCHAIN" \
+    < /dev/null > "$LOG" 2>&1 &
+  echo "$!"
+) && echo "canary PID $CANARY_PID"
+```
+
+```bash
+CONST='api/tide/const?lon=122.36,122.47&lat=25.02,24.82&constituent=m2,k1&mode=row'
+"$SRC/conf/https_smoke.sh" --host "$HOST" --mode same --prod-port 443 \
+    --out-root "/home/odbadmin/tmp/tide-v034-$SHA-smoke" \
+  && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode same --prod-port 443 \
+    --out-root "/home/odbadmin/tmp/tide-v034-$SHA-smoke" --query "$CONST" \
+  && const_checks 8041 "${VERSION:?set to contained or fixed}"
+```
+
+Stop each canary with `kill "$CANARY_PID"` and confirm that the PID and the
+8041 listener are gone. Do not continue unless both versions passed.
+
+### Deploy
+
+```bash
+WORK=/home/odbadmin/tmp/tide-v034-deploy-$(date +%Y%m%dT%H%M%S)
+runtime_state v0.3.3 \
+  && "$SRC/conf/replace_runtime_files.sh" deploy --rel "$REL" --src "$SRC" \
+    --commit "$SHA" --work "$WORK" \
+  && "$SRC/conf/pm2_restart_check.sh" --pm2-home /home/odbadmin/.pm2 --name tide \
+  && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode prod --prod-port 443 \
+       --out-root "/home/odbadmin/tmp/tide-v034-$SHA-smoke" \
+  && const_checks 443 fixed && runtime_state fixed
+```
+
+It is complete only if all of these hold:
+
+- the chain printed `OK runtime_state: v0.3.3`, `OK deploy`, `OK restart`,
+  `PASS prod`, `OK const_checks: port 443 serves the fixed version`, and
+  `OK runtime_state: fixed`;
+- the other 12 runtime files still match the baseline;
+- `tide` has two workers and no new error in its log since the restart;
+- MHW, the Dask scheduler and worker, and every other PM2 app keep their
+  PIDs and restart counts, and no `Client-tideapi-*` client appears.
+
+Do not send a URL in `jsonsrc` to production: `jsonsrc=null`, the inline
+query, and the file hashes identify the deployed version. The proof that
+nothing is fetched is the offline test suite.
+
+### v0.3.4 recovery
+
+This section overrides the general "run `restore`" rule and the `restore`
+command printed by `replace_runtime_files.sh`. `restore` would put v0.3.3
+back, which still fetches remote URLs. Do not run it, by hand or in a script,
+unless the owner approves that step separately and a verified block on
+`jsonsrc` is already in place in front of the API.
+
+1. **PM2 daemon failure** ("no running PM2 daemon" or "died or changed
+   during the run"): stop and report, as in "Daemon failures". Run no `pm2`
+   command and change no file.
+2. **Any other failure, including a `deploy` that stopped part way:** run
+   `runtime_state known` first and act on what it prints, not on what the
+   failed step should have done. If it fails (a file is `missing` or
+   `UNKNOWN`, or a hash cannot be computed), stop and report with that
+   output; the owner decides.
+3. **All files known:** report the failed check, then deploy the contained
+   version with a new work directory. The first `WORK` and its backups stay
+   untouched. lon/lat keeps working; `jsonsrc` returns HTTP 400 until a
+   corrected version is deployed.
+
+```bash
+SAFE_WORK=/home/odbadmin/tmp/tide-v034-contained-$(date +%Y%m%dT%H%M%S)
+runtime_state known \
+  && "$SAFE_SRC/conf/replace_runtime_files.sh" deploy --rel "$REL" \
+    --src "$SAFE_SRC" --commit "$SAFE_SHA" --work "$SAFE_WORK" \
+  && "$SAFE_SRC/conf/pm2_restart_check.sh" --pm2-home /home/odbadmin/.pm2 --name tide \
+  && "$SAFE_SRC/conf/https_smoke.sh" --host "$HOST" --mode prod --prod-port 443 \
+       --out-root "/home/odbadmin/tmp/tide-v034-$SAFE_SHA-smoke" \
+  && const_checks 443 contained && runtime_state contained
+```
+
+If this fails too, stop and report. Switching the store to TPXO9 (see
+"Rollback") is independent of this and keeps whichever code is deployed.
 
 ## Tide Dask-client removal rollout (PR #11; merged and deployed 2026-11-09)
 

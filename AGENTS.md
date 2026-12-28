@@ -76,6 +76,10 @@ does not create a Dask client or submit Dask tasks. Dask remains available in
 the separate `dask-tools` dependency group for benchmarks and local
 simulation; it is not part of the Tide API runtime dependency set.
 
+Never fetch a URL supplied in a request. `/api/tide/const` parses `jsonsrc`
+only as bounded inline JSON (`parse_jsonsrc()` in `tide_app.py`);
+`tests/test_const_jsonsrc.py` checks that no request reaches the network.
+
 The shared Dask scheduler remains mutual-TLS and loopback-only for services
 that use it, including MHW. This Tide change removes only the Tide API's
 client and its `tide-client` credential requirement; it does not stop or
@@ -103,6 +107,9 @@ by hash, and swapped in with its own atomic rename (Gunicorn runs with
 `--reload`); use `conf/replace_runtime_files.sh` (`deploy`/`restore`) rather
 than hand-typed commands. The renames together are not one transaction: if
 `deploy` fails after the first one, run `restore` before anything else.
+Exception: the v0.3.4 rollout never restores v0.3.3, which still fetches
+remote URLs. Its own recovery section in `dev_tpxo10/DEPLOYMENT_VM24.md`
+takes precedence over that rule and over the script's `restore` hints.
 That script and `conf/https_smoke.sh` are fail-fast and covered by
 `tests/test_ops_scripts.py`. Run both from the merged checkout
 (they are not deployed). A deployment is not complete until

@@ -2260,8 +2260,7 @@ def test_v033_release_status_is_current_in_maintainer_docs():
     agents = (DOC.parents[1] / "AGENTS.md").read_text()
     workspace = (DOC.parent / "README.md").read_text()
 
-    assert changelog.startswith(
-        "#### ver 0.3.3 / API v1.1.0 (production deployed 2026-11-09)")
+    assert "#### ver 0.3.3 / API v1.1.0 (production deployed 2026-11-09)" in changelog
     assert "designated v0.3.3 / API v1.1.0" in agents
     assert "deployed on 2026-11-09" in agents
     assert "not yet deployed" not in agents
