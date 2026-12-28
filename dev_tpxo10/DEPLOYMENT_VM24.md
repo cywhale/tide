@@ -13,8 +13,9 @@ plus a hot patch of two Tide files). API version: v1.1.0.
   `f9c1e47f14f3048a5a04d117c4cb8c05943bc5f8`): deployed to production on
   2026-11-09. See "Tide Dask-client removal rollout" and the deployment
   evidence. The API version remains v1.1.0.
-- v0.3.4 / API v1.1.0 (`jsonsrc` without remote URLs): prepared, not yet
-  deployed. See "v0.3.4 rollout".
+- v0.3.4 / API v1.1.0 (`jsonsrc` without remote URLs; PR #15, merge commit
+  `680ec33942928dc383dba2a05c2b5866dd323e66`): deployed to production on
+  2026-12-28. See "v0.3.4 rollout" and the deployment evidence.
 - Shared py311 maintenance, 2026-11-03: Zarr aligned from 2.18.6 to 2.18.7,
   and no other package changed. This was not a release and not a runtime
   deployment; see "Py311 Zarr alignment".
@@ -28,7 +29,9 @@ plus a hot patch of two Tide files). API version: v1.1.0.
   files (`tide_app.py`, `__init__.py`, `src/*.py`, `conf/start_app.sh`,
   `conf/ecosystem.config.js`) with the deployed commit. Docs, tests, and
   notebooks are not deployed and may lag.
-- Code: the Dask-client-removal runtime manifest from PR #11, merge commit
+- Code: v0.3.4 since 2026-12-28: `tide_app.py` from PR #15, merge commit
+  `680ec33`; every other runtime file is unchanged from v0.3.3.
+- Earlier code: the Dask-client-removal runtime manifest from PR #11, merge commit
   `f9c1e47f14f3048a5a04d117c4cb8c05943bc5f8`, was deployed on 2026-11-09
   and is designated v0.3.3 / API v1.1.0. Before the v0.3.2 deployment it ran
   v0.3.1 plus the 2026-10-24 Dask TLS hot patch of `conf/start_app.sh` and
@@ -409,7 +412,13 @@ matched the commit. No service was stopped, started, or restarted, and no
   See "MHW facts for the maintenance" and "MHW restart and post-restart
   smoke".
 
-## v0.3.4 rollout: jsonsrc without remote URLs (not yet deployed)
+## v0.3.4 rollout: jsonsrc without remote URLs (deployed 2026-12-28)
+
+This rollout ran on 2026-12-28 at
+`680ec33942928dc383dba2a05c2b5866dd323e66`. Both suites, both canaries, and
+every completion check passed, and no recovery was needed. The evidence is in
+`dev_tpxo10/deployment/2026-12-28_v034_jsonsrc.md`. The procedure below is
+kept for audit and because its recovery section still applies to v0.3.4.
 
 v0.3.4 removes remote URL input from `/api/tide/const` `jsonsrc`; the API
 version stays v1.1.0. Only `tide_app.py` changes. The other two manifest

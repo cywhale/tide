@@ -2255,16 +2255,17 @@ def test_dask_client_removal_rollout_is_scoped_and_records_deployment():
     assert "`conf/start_app.sh`" in old and "`src/dask_client_manager.py`" in old
 
 
-def test_v033_release_status_is_current_in_maintainer_docs():
+def test_v034_release_status_is_current_in_maintainer_docs():
     changelog = (DOC.parents[1] / "change_log.md").read_text()
     agents = (DOC.parents[1] / "AGENTS.md").read_text()
     workspace = (DOC.parent / "README.md").read_text()
 
     assert "#### ver 0.3.3 / API v1.1.0 (production deployed 2026-11-09)" in changelog
-    assert "designated v0.3.3 / API v1.1.0" in agents
+    assert "#### ver 0.3.4 / API v1.1.0 (production deployed 2026-12-28)" in changelog
+    assert "production runtime is v0.3.4 / API v1.1.0, deployed on 2026-12-28" in _flat(agents)
     assert "deployed on 2026-11-09" in agents
     assert "not yet deployed" not in agents
-    assert "production now runs v0.3.3 / API v1.1.0" in workspace
+    assert "production now runs v0.3.4 / API v1.1.0" in workspace
     assert "Deployment to VM24 is not part of this workspace" not in workspace
 
 
