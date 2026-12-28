@@ -1,10 +1,12 @@
-"""/api/tide/const `jsonsrc` never reaches the network.
+"""/api/tide/const `jsonsrc`: inline JSON only, and never the network.
 
 Every request goes through `api`, which asserts that nothing was attempted at
 the requests layer, in DNS, or on an outbound socket. Attempts are recorded
 before they are refused, so code that swallows the refusal still fails here.
 """
+import json
 import socket
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -20,7 +22,20 @@ CONS = ["m2", "k1", "o1"]
 INVALID = (1, 5)            # (lat, lon) index of the flag==2 node
 
 ERROR = {"Error": "Invalid jsonsrc. Expected inline JSON with longitude and latitude arrays."}
-INLINE = '{"longitude":[120.0],"latitude":[10.0]}'
+
+
+def _inline(lon, lat, **extra):
+    return json.dumps({"longitude": lon, "latitude": lat, **extra})
+
+
+def _padded(size):
+    text = _inline([120.0], [10.0])
+    return text + " " * (size - len(text))
+
+
+def _raw(lon):
+    """JSON text whose longitude array holds `lon` verbatim."""
+    return '{"longitude":[%s],"latitude":[10.0]}' % lon
 
 
 def _store(path):
@@ -124,9 +139,118 @@ def test_url_is_rejected_without_network(api, selections, url):
     assert selections == []
 
 
-def test_inline_json_is_not_accepted(api, selections):
-    _assert_rejected(api({"jsonsrc": INLINE}))
+@pytest.mark.parametrize("text", [
+    # not a JSON object
+    "   ", "{bad", "null", "true", "120", "[120.0,10.0]", '"text"', _inline([120.0], [10.0]) + "x",
+    # wrong shape
+    "{}", '{"longitude":[120.0]}', '{"latitude":[10.0]}', _inline(120.0, 10.0), _inline("120", "10"),
+    _inline([[120.0]], [[10.0]]), _inline({"a": 1}, {"a": 1}), _inline([120.0, 120.1], [10.0]), _inline([], []),
+    # not finite numbers
+    _inline(["120.0"], ["10.0"]), _inline([True], [True]), _inline([None], [10.0]),
+    _raw("NaN"), _raw("Infinity"), _raw("-Infinity"), _raw("1e400"), _raw("9" * 400), _raw("9" * 5000),
+    # nesting
+    "[" * 4096 + "]" * 4096, '{"longitude":' + "[" * 4000 + "]" * 4000 + ',"latitude":[10.0]}',
+    '{"a":' * 1300 + "1" + "}" * 1300,
+    # ambiguous
+    '{"longitude":[1.0],"longitude":[120.0],"latitude":[10.0]}',
+    '{"longitude":[120.0],"latitude":[1.0],"latitude":[10.0]}',
+    # one over each limit; the last is under 8192 characters but not bytes
+    _inline([120.0] * 257, [10.0] * 257), _padded(8193), _inline([120.0], [10.0], name="x")[:-2] + "\u6f6e" * 2720 + '"}',
+], ids=lambda text: text[:24])
+def test_invalid_jsonsrc_is_a_fixed_400(api, selections, text):
+    _assert_rejected(api({"jsonsrc": text}))
+    _assert_rejected(api({"jsonsrc": text, "lon": "120", "lat": "10"}))     # no fallback
     assert selections == []
+
+
+def test_error_does_not_echo_the_input(api):
+    assert "MARKER" not in api({"jsonsrc": _inline(["MARKER"], [10.0])}).text
+
+
+def test_overlong_input_is_rejected_before_parsing(api, monkeypatch):
+    import tide_app
+    parsed = []
+    monkeypatch.setattr(tide_app, "json", SimpleNamespace(
+        loads=lambda text, **k: parsed.append(len(text)) or json.loads(text, **k)))
+    _assert_rejected(api({"jsonsrc": _padded(8193)}))
+    assert parsed == []
+    assert api({"jsonsrc": _padded(8192)}).status_code == 200
+    assert parsed == [8192]
+
+
+def test_repeated_jsonsrc_parameter_is_rejected(api, selections):
+    good = _inline([120.0], [10.0])
+    for pair in ((good, good), (good, ""), ("", good), ("", "")):
+        _assert_rejected(api([("jsonsrc", v) for v in pair] + [("lon", "120"), ("lat", "10")]))
+    assert selections == []
+
+
+def test_internal_errors_are_not_reported_as_bad_input(api, client, monkeypatch):
+    import src.config as config
+
+    def broken(*args, **kwargs):
+        raise ValueError("adapter bug")
+    monkeypatch.setattr(config.adapter, "sel_points", broken, raising=False)
+    assert api({"jsonsrc": _inline([120.0], [10.0])}).status_code == 500
+
+
+# ---------- valid inline JSON behaves exactly like lon/lat ----------
+
+POINTS = {
+    "single": ([120.0], [10.0]),
+    "several": ([120.0, 120.1, 0.1], [10.0, 10.1, 10.0]),
+    "negative longitude": ([-0.1, 120.0], [10.0, 10.0]),
+    "near zero": ([0.0, 0.001, 0.016], [10.0, 10.0, 10.0]),
+    "duplicates": ([120.0, 120.0], [10.0, 10.0]),
+    "invalid node": ([float(LON[INVALID[1]]), 120.0], [float(LAT[INVALID[0]]), 10.0]),
+    "integers": ([120, 0], [10, 10]),
+    "maximum points": ([120.0] * 256, [10.0] * 256),
+}
+
+
+def _both(api, lon, lat, **params):
+    inline = api({**params, "jsonsrc": _inline(lon, lat)})
+    lonlat = api({**params, "lon": ",".join(map(str, lon)), "lat": ",".join(map(str, lat))})
+    assert inline.status_code == lonlat.status_code
+    assert inline.content == lonlat.content
+    return inline
+
+
+@pytest.mark.parametrize("points", POINTS)
+@pytest.mark.parametrize("mode", [None, "list", "row", "long", "object"])
+def test_inline_equals_lonlat(api, points, mode):
+    params = {"append": "z,u,v", "complex": "amp,ph,hc", **({"mode": mode} if mode else {})}
+    assert _both(api, *POINTS[points], **params).status_code == 200
+
+
+@pytest.mark.parametrize("params", [
+    {"constituent": "m2"}, {"append": "u"}, {"complex": "hc"}, {"tol": 0.25}, {"mode": "row,nearest"}])
+def test_inline_equals_lonlat_for_other_options(api, params):
+    assert _both(api, [120.0, 120.1], [10.0, 10.1], **params).status_code == 200
+
+
+def test_out_of_range_and_uncovered_points_keep_the_existing_error(api):
+    for lon, lat in (([500.0], [10.0]), ([1e300], [10.0]), ([60.0], [10.0])):
+        response = _both(api, lon, lat)
+        assert response.status_code == 400 and "outside the tide grid" in response.json()["detail"]
+
+
+def test_valid_jsonsrc_wins_over_lonlat_and_ignores_other_keys(api):
+    params = {"constituent": "m2", "mode": "row"}
+    expected = api({**params, "lon": "120", "lat": "10"}).content
+    text = _inline([120.0], [10.0], name="station", id=7)
+    assert api({**params, "jsonsrc": text, "lon": "bad", "lat": "10.1"}).content == expected
+
+
+def test_openapi_describes_inline_json_only(api):
+    schema = api({}, "/api/swagger/tide/openapi.json").json()
+    params = {p["name"]: p for p in schema["paths"]["/api/tide/const"]["get"]["parameters"]}
+    assert schema["info"]["version"] == "1.1.0"
+    assert "request" not in params
+    assert "valid URL" not in params["jsonsrc"]["description"]
+    # Only lon/lat are prefilled, so "Try it out" sends one coordinate source.
+    assert "example" not in json.dumps(params["jsonsrc"]["schema"]) and "example" not in params["jsonsrc"]
+    assert params["lon"]["schema"]["example"] and params["lat"]["schema"]["example"]
 
 
 def test_lonlat_still_works_without_or_with_empty_jsonsrc(api):
