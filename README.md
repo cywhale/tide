@@ -18,6 +18,8 @@
 
 * e.g. https://eco.odb.ntu.edu.tw/api/tide/const?lon=-157.86453,-70.9137&lat=21.303333,41.6212&constituent=m2,k1&complex=amp,ph&append=z,u,v&mode=row
 
+* `jsonsrc` takes the same points as inline JSON instead of lon/lat, e.g. `jsonsrc={"longitude":[122.36,122.47],"latitude":[25.02,24.82]}` (URL-encoded). It accepts at most 256 points and 8192 bytes after URL decoding; a URL is not accepted. A proxy may refuse a very long request URL before it reaches the API, so round coordinates (5 decimals are about 1 m) or split large requests.
+
 3. Get daily tide extremes with sun/moon information
 
 * e.g. https://eco.odb.ntu.edu.tw/api/tide/forecast?lon=123.442&lat=25.086&date=2026-07-08&tz=+08:00
