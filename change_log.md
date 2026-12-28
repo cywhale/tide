@@ -1,6 +1,6 @@
 #### ver 0.3.4 / API v1.1.0 (not yet deployed) Remove remote URL input from /api/tide/const jsonsrc
 
-    -- Security: `jsonsrc` no longer accepts a URL, and the API no longer downloads anything on behalf of a request. Download the JSON yourself and pass its content inline, or use lon/lat.
+    -- Security: `/api/tide/const` no longer fetches remote URLs supplied through `jsonsrc`. Download the JSON yourself and pass its content inline, or use lon/lat.
     -- `jsonsrc` accepts an inline JSON object with equal-length `longitude` and `latitude` arrays of finite numbers: at most 256 points and 8192 bytes after URL decoding. Other keys are ignored.
     -- Invalid `jsonsrc`, including a repeated parameter or a repeated coordinate key, returns a fixed HTTP 400 and never falls back to lon/lat. lon/lat queries are unchanged.
 
