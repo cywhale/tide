@@ -37,7 +37,7 @@ set -euo pipefail
 shopt -s inherit_errexit 2>/dev/null || true
 
 # Imported modules first, tide_app.py last (see above).
-MANIFEST=(conf/start_app.sh src/dask_client_manager.py src/store_adapter.py src/tide_forecast.py tide_app.py)
+MANIFEST=(conf/start_app.sh src/dask_client_manager.py src/model_utils.py src/store_adapter.py src/tide_forecast.py tide_app.py)
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 usage() { sed -n '2,34p' "$0" >&2; exit 2; }

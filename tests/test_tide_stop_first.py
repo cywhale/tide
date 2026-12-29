@@ -504,7 +504,7 @@ def test_an_interrupted_restore_can_be_repeated(box):
     assert box.run("deploy").returncode == 0
     r = box.run("recover", fail="mv", fail_from=3)
     assert r.returncode != 0 and "report to the owner" in r.stderr
-    assert box.versions() == NEW[:3] + OLD[3:] and box.tide() == ("stopped", False)
+    assert box.versions() == NEW[:-2] + OLD[-2:] and box.tide() == ("stopped", False)     # last file first
     _recovers(box, ["restart tide"])
 
 
@@ -638,6 +638,29 @@ def test_recover_refuses_what_it_cannot_verify(box, prepare, why):
     r = box.run("recover")
     assert why in r.stderr and "report" in r.stderr
     _refused(box, r, versions)
+
+
+@pytest.mark.parametrize("state", ["online", "stopped"])
+@pytest.mark.parametrize("later", [["src/model_utils.py", "src/tide_forecast.py", "tide_app.py"], ["src/model_utils.py"]])
+def test_the_five_file_script_of_v035_does_not_touch_v036(box, later, state):
+    """`old` is v0.3.4. v0.3.5 is deployed by its own script, which replaces five
+    files; then v0.3.6 is live (or only its sixth file is left of it)."""
+    sixth = "src/model_utils.py"
+    script = box.src / "conf/replace_runtime_files.sh"
+    assert script.read_text().count(f" {sixth}") == 1
+    script.write_text(script.read_text().replace(f" {sixth}", ""))
+    (box.src / sixth).write_text(f"old {sixth}\n")
+    box.git("commit", "-qam", "v0.3.5")
+    v035 = box.git("rev-parse", "HEAD")
+    assert box.run("deploy", commit=v035).returncode == 0
+    live = ["v036" if f in later else "old" if f == sixth else "new" for f in MANIFEST]
+    box.release(*live)
+    if state == "stopped":
+        box.pm2("stop", "tide")
+    (box.box / "pm2.log").write_text("")
+    before = box.snapshot()
+    _refused(box, box.run("recover", commit=v035), live)
+    assert box.snapshot() == before
 
 
 @pytest.mark.parametrize("mode", ["deploy", "recover"])
