@@ -102,10 +102,10 @@ Operator details, rollback commands, and their verification status live in
 `/home/odbadmin/python/conf/DASK_TLS_RUNBOOK.md` is kept as history and for a
 possible later restoration of Dask.
 
-The production runtime is v0.3.4 / API v1.1.0, deployed on 2026-12-28
-(PR #15: `jsonsrc` takes inline JSON only). v0.3.5 is prepared, not deployed.
-Never go back to v0.3.3 (deployed on 2026-11-09) or earlier: they fetch remote
-URLs.
+The production runtime is v0.3.5 / API v1.1.0, deployed on 2026-12-29
+(PR #17: circular longitude selection). Its recovery target is v0.3.4,
+deployed on 2026-12-28 (PR #15: `jsonsrc` takes inline JSON only). Never go
+back to v0.3.3 (deployed on 2026-11-09) or earlier: they fetch remote URLs.
 
 Deploy and recover v0.3.5 only with `conf/tide_stop_first.sh deploy|recover`,
 run from the merged checkout as in the v0.3.5 section of
@@ -129,8 +129,8 @@ a Tide deployment. If a check fails, run `recover` with the same `WORK`. If
 `recover` refuses or fails, or the PM2 daemon is missing or unhealthy, stop
 and report to the owner: run no `pm2` command (a `pm2` CLI that cannot reach a
 daemon starts one) and write no release file. `pm2_restart_check.sh
---daemon-only` and `ps` are safe for a read-only look. The rollback is
-validated in a sandbox only, not in production.
+--daemon-only` and `ps` are safe for a read-only look. `recover` was rehearsed
+on VM24 with the real PM2 5.4.2 and dummy apps; it has never run in production.
 
 Tests: `tests/test_tide_stop_first.py` (the whole sequence and its failures,
 with dummy apps), `tests/test_v035_runbook.py` (the runbook's commands),
