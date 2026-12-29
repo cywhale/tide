@@ -241,7 +241,7 @@ def _select_point_constants(lon: float, lat: float) -> Tuple[np.ndarray, np.ndar
         )
     tol = 0.5 * config.gridSz
     try:
-        dsub = config.adapter.sel_point(lon, lat, tol)
+        dsub = config.adapter.sel_point(lon, lat, tol, default_tol=True)
     except Exception as exc:
         raise HTTPException(
             status_code=400,

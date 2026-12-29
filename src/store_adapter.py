@@ -105,6 +105,28 @@ def valid_lonlat(lon, lat) -> bool:
                 and np.all((lat >= LAT_MIN) & (lat <= LAT_MAX)))
 
 
+def bbox_arc(lon0: float, lon1: float) -> tuple[float, float]:
+    """The longitudes a bbox request means, as (west, east): eastward from
+    `west`, `east - west` degrees wide (0 to 360). `east` may exceed 360 when
+    the arc crosses the seam. The only place that decides the direction.
+
+    In order, `lon0 < lon1` is taken as it is, however wide. Reversed, the
+    ends are sorted if they are at most 180 degrees apart, and otherwise the
+    arc runs eastward from `lon0` across 0 or 180; a reversed pair never means
+    more than 180 degrees. Takes values accepted by `valid_lonlat`; raises
+    ValueError for mixed conventions and for a reversed full circle."""
+    if min(lon0, lon1) < 0 and max(lon0, lon1) > 180:
+        raise ValueError("lon0 and lon1 must use the same longitude convention: both in "
+                         "[-180, 180] or both in [0, 360].")
+    if (lon0, lon1) in ((360, 0), (180, -180)):
+        raise ValueError("For the full circle use lon0=0&lon1=360 or lon0=-180&lon1=180.")
+    if lon0 <= lon1:
+        return lon0, lon1
+    if lon0 - lon1 <= 180 + 1e-9:       # 256.1 - 76.1 is 180.00000000000003
+        return lon1, lon0
+    return lon0, lon1 + 360
+
+
 class StoreSchemaError(RuntimeError):
     """Fail-closed schema detection error (D9)."""
 
@@ -249,20 +271,24 @@ class StoreAdapter:
         return ds.sel(constituents=list(constituents))
 
     # -- selection (lazy; no data .values here) ----------------------------
-    def _seam_tolerance(self, tol: float) -> float:
-        """`tol`, or half the seam cell if `tol` already covers half of every
-        other cell. The 0/360 cell of the TPXO grids is 4e-6 degree wider
-        than the rest, so half a nominal cell would leave a gap at its
-        middle. A seam more than 1% wider is a coverage limit instead."""
+    def _half_cell(self, tol: float) -> float:
+        """A default `tol` of half a nominal cell, widened to half the seam
+        cell. The 0/360 cell of the TPXO grids is 4e-6 degree wider than the
+        rest, so half a nominal cell would leave a gap at its middle. A seam
+        more than 1% wider is a coverage limit instead, and a `tol` that does
+        not cover the other cells is returned as it is."""
         step = np.diff(self._ring).max(initial=0.0)
-        if self._seam_gap <= 1.01 * step and tol >= step / 2:
+        if self._seam_gap <= 1.01 * step and tol >= step / 2 - 1e-9:
             return max(tol, self._seam_gap / 2)
         return tol
 
-    def nearest_lon(self, lons, tol: float) -> np.ndarray:
+    def nearest_lon(self, lons, tol: float, default_tol: bool = False) -> np.ndarray:
         """Index of the store longitude nearest to each of `lons` (degrees,
         [-180, 360]) by circular distance, or -1 beyond `tol`. A tie goes
-        east, as in pandas. O(n log N), without a distance matrix."""
+        east, as in pandas. O(n log N), without a distance matrix.
+
+        `default_tol=True` says that `tol` is the default half cell, not a
+        limit the user gave: only then is the whole seam cell covered."""
         ring = self._ring
         lons = np.asarray(lons, dtype=float)
         x = np.mod(lons, 360.0)
@@ -272,7 +298,7 @@ class StoreAdapter:
         east = (west + 1) % len(ring)
         d_west = x - ring[west]
         d_east = ring[east] + np.where(east == 0, 360.0, 0.0) - x
-        ok = (np.minimum(d_west, d_east) <= self._seam_tolerance(tol)) \
+        ok = (np.minimum(d_west, d_east) <= (self._half_cell(tol) if default_tol else tol)) \
             & (lons >= LON_MIN) & (lons <= LON_MAX)
         return np.where(ok, np.where(d_west < d_east, west, east), -1)
 
@@ -283,27 +309,31 @@ class StoreAdapter:
             np.asarray(lats, dtype=float),
             method="nearest", tolerance=tol)
 
-    def _nearest_nodes(self, lons, lats, tol: float):
-        lon_idx, lat_idx = self.nearest_lon(lons, tol), self.nearest_lat(lats, tol)
+    def _nearest_nodes(self, lons, lats, tol: float, default_tol: bool):
+        lon_idx = self.nearest_lon(lons, tol, default_tol)
+        lat_idx = self.nearest_lat(lats, tol)
         if np.any(lon_idx < 0) or np.any(lat_idx < 0):
             raise KeyError("not all points are within tolerance of the grid")
         return lon_idx, lat_idx
 
     def sel_point(self, lon: float, lat: float, tol: float,
-                  constituents: Optional[Iterable] = None) -> xr.Dataset:
-        """Nearest node to one point; KeyError beyond `tol`."""
-        lon_idx, lat_idx = self._nearest_nodes([lon], [lat], tol)
+                  constituents: Optional[Iterable] = None,
+                  default_tol: bool = False) -> xr.Dataset:
+        """Nearest node to one point; KeyError beyond `tol` (see
+        `nearest_lon` for `default_tol`)."""
+        lon_idx, lat_idx = self._nearest_nodes([lon], [lat], tol, default_tol)
         ds = self.select_constituents(self.ds, constituents)
         return ds.isel({self.lon_name: int(lon_idx[0]), self.lat_name: int(lat_idx[0])})
 
     def sel_points(self, lons: Sequence[float], lats: Sequence[float],
-                   tol: float, constituents: Optional[Iterable] = None
-                   ) -> xr.Dataset:
+                   tol: float, constituents: Optional[Iterable] = None,
+                   default_tol: bool = False) -> xr.Dataset:
         """Vectorized point-paired (NOT Cartesian) nearest selection over a
         `points` dimension — the /api/tide/const access pattern (F3).
         Preserves point order; duplicate coordinates yield duplicate rows;
-        any point beyond `tol` raises KeyError."""
-        lon_idx, lat_idx = self._nearest_nodes(lons, lats, tol)
+        any point beyond `tol` raises KeyError (see `nearest_lon` for
+        `default_tol`)."""
+        lon_idx, lat_idx = self._nearest_nodes(lons, lats, tol, default_tol)
         ds = self.select_constituents(self.ds, constituents)
         return ds.isel({self.lon_name: xr.DataArray(lon_idx, dims="points"),
                         self.lat_name: xr.DataArray(lat_idx, dims="points")})
@@ -314,6 +344,10 @@ class StoreAdapter:
         turn = math.floor((x - self._ring[0]) / 360.0)
         i = np.searchsorted(self._ring, x - 360.0 * turn, side=side)
         return int(i) + turn * len(self._ring)
+
+    def _end_halo(self, x: float, halo: float) -> float:
+        in_seam_cell = (x - self._ring[0]) % 360.0 > self._ring[-1] - self._ring[0]
+        return self._half_cell(halo) if in_seam_cell else halo
 
     def bbox_indices(self, lon0: float, lon1: float, lat0: float, lat1: float,
                      sample: int = 1, halo: float = 0.0):
@@ -326,7 +360,11 @@ class StoreAdapter:
         lon0` degrees wide as given (so -180..180 is the full circle), or 360
         more when `lon0 > lon1`. Indices follow the arc from west to east
         across the 0/360 seam, each node at most once, and the stride is
-        applied after that (round 22 F1/F5)."""
+        applied after that (round 22 F1/F5).
+
+        A halo of half a cell reaches the node nearest to either end. In the
+        slightly wider seam cell that takes `_half_cell(halo)`, for an end
+        that lies in it and for no other."""
         lat = self.lat
         jlo = int(np.searchsorted(lat, lat0 - halo, side="left"))
         jhi = int(np.searchsorted(lat, lat1 + halo, side="right"))
@@ -336,13 +374,9 @@ class StoreAdapter:
         width = lon1 - lon0 if lon0 <= lon1 else lon1 - lon0 + 360.0
         west, east = lon0 % 360.0, lon1 % 360.0
         turns = round((west + width - east) / 360.0)
-        ilo = self._unrolled(west - halo, "left")
-        ihi = self._unrolled(east + halo, "right") + turns * n
+        ilo = self._unrolled(west - self._end_halo(west, halo), "left")
+        ihi = self._unrolled(east + self._end_halo(east, halo), "right") + turns * n
         lon_full = np.arange(ilo, min(ihi, ilo + n)) % n
-        if lon_full.size == 0 and halo > 0:
-            # An arc in the middle of the slightly wider seam cell.
-            near = int(self.nearest_lon([lon0], halo)[0])
-            lon_full = np.arange(near, near + 1) if near >= 0 else lon_full
         return lat_idx, lon_full[::sample]
 
     def isel_grid(self, lat_idx, lon_idx,

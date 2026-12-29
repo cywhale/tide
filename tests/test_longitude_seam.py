@@ -43,10 +43,12 @@ def nearest(axis, q):
 
 
 def arc_nodes(axis, west, east, halo=TOL):
-    """Reference: the nodes of the arc west..east, west first, each once."""
-    found = sorted((x + turn, i) for turn in (-360, 0, 360) for i, x in enumerate(axis)
-                   if west - halo <= x + turn <= east + halo)
-    return list(dict.fromkeys(i for _, i in found))
+    """Reference: the nodes of the arc west..east, west first, each once: all
+    within the halo, and the node nearest to either end."""
+    unrolled = [(x + turn, i) for turn in (-360, 0, 360) for i, x in enumerate(axis)]
+    found = {p for p in unrolled if west - halo <= p[0] <= east + halo}
+    found |= {min(unrolled, key=lambda p: abs(p[0] - end)) for end in (west, east)}
+    return list(dict.fromkeys(i for _, i in sorted(found)))
 
 
 def _dataset(lon, lat):
@@ -128,10 +130,13 @@ def predicted(monkeypatch):
 
 @pytest.fixture
 def no_selection(client, monkeypatch):
-    """Fails the test if a request reaches the store."""
+    """Answers 500 to a request that reaches the store."""
     import src.config as config
+
+    def read(*args, **kwargs):
+        raise AssertionError("the store was read")
     for name in ("sel_point", "sel_points", "isel_grid"):
-        monkeypatch.setattr(config.adapter, name, lambda *a, **k: pytest.fail("the store was read"), raising=False)
+        monkeypatch.setattr(config.adapter, name, read, raising=False)
 
 
 def _const(client, lon, lat, **params):
@@ -185,7 +190,7 @@ def test_the_repeated_meridian_is_one_node():
 def test_seam_midpoint_and_ties():
     adapter = _adapter(LON)
     middle = (LON[0] + LON[-1] - 360) / 2
-    assert adapter.nearest_lon([middle - 1e-9, middle + 1e-9], TOL).tolist() == [LAST, FIRST]
+    assert adapter.nearest_lon([middle - 1e-9, middle + 1e-9], TOL, default_tol=True).tolist() == [LAST, FIRST]
     # A tie goes east, inside the ring and at the seam, as pandas does.
     exact = _adapter(np.arange(360.0))
     assert exact.nearest_lon([10.5, 359.5, -0.5], 0.5).tolist() == [11, 0, 0]
@@ -195,7 +200,23 @@ def test_seam_midpoint_and_ties():
 def test_the_whole_circle_is_covered_by_the_default_tolerance():
     adapter = _adapter(LON)
     q = np.concatenate([np.linspace(-0.05, 0.05, 20001), (LON[:-1] + LON[1:]) / 2])
-    assert adapter.nearest_lon(q, TOL).min() >= 0
+    assert adapter.nearest_lon(q, TOL, default_tol=True).min() >= 0
+
+
+def test_a_given_tolerance_is_never_widened():
+    adapter = _adapter(LON)
+    x = 0.016664                                        # 0.0166681 from the last node, the nearest
+    for tol in (0.016667, TOL, 0.0166680):
+        assert adapter.nearest_lon([x], tol).tolist() == [-1]
+        for select in (lambda: adapter.sel_point(x, 0, tol), lambda: adapter.sel_points([x], [0], tol)):
+            with pytest.raises(KeyError):
+                select()
+    assert adapter.nearest_lon([x], 0.0166681).tolist() == [LAST]
+    assert float(adapter.sel_point(x, 0, TOL, default_tol=True)["lon_z"]) == LON[-1]
+    # The default covers a seam cell, not a gap, and only if it covers the other cells.
+    assert adapter.nearest_lon([x], 0.01, default_tol=True).tolist() == [-1]
+    regional = _adapter(np.arange(1, 10800) / 30)       # no node at 0: the seam is two cells wide
+    assert regional.nearest_lon([0.0], TOL, default_tol=True).tolist() == [-1]
 
 
 def test_a_smaller_tolerance_stays_strict_at_the_seam():
@@ -310,6 +331,29 @@ def test_tolerance_and_nearest_mode_at_the_seam(client):
     assert _const(client, ["0"], [11]).status_code == 400       # latitude is not covered
 
 
+@pytest.mark.parametrize("tol, status", [
+    (None, 200), ("0", 200), ("-1", 200),               # the default half cell covers the seam cell
+    ("0.016667", 400), (str(TOL), 400), ("0.016668", 400), ("0.0166681", 200), ("0.25", 200), ("9", 200),
+    ("nan", 400)])
+def test_a_given_tolerance_is_strict_on_every_endpoint(client, tol, status):
+    """0.016664 is 0.0166681 from the nearest node."""
+    extra = {} if tol is None else {"tol": tol}
+    inline = json.dumps({"longitude": [0.016664, 120], "latitude": [10, 10]})
+    for path, params in (("/api/tide", {"lon0": 0.016664, "lat0": 10}),
+                         ("/api/tide/const", {"lon": "0.016664,120", "lat": "10,10"}),
+                         ("/api/tide/const", {"jsonsrc": inline})):
+        r = client.get(path, params={**params, **extra})
+        assert r.status_code == status, (path, params)
+        if status == 400:
+            assert "outside the tide grid" in r.json()["detail"]
+
+
+def test_a_given_tolerance_is_capped_at_a_quarter_degree(client):
+    for lat, status in ((10.2, 200), (10.3, 400)):      # the rows are 2 degrees apart
+        assert _const(client, [120], [lat], tol=9).status_code == status
+        assert client.get("/api/tide", params={"lon0": 120, "lat0": lat, "tol": 9}).status_code == status
+
+
 def test_global_two_degree_grid(client):
     lon = np.arange(-180, 180, 2)
     expected = [nearest(LON, x) for x in lon]
@@ -370,46 +414,187 @@ def test_out_of_range_coordinates_are_rejected_everywhere(client, usno, no_selec
     assert usno == []
 
 
-# ---------- /api/tide bbox ----------
+# ---------- /api/tide bbox: which way round ----------
 
-BOXES = [(-0.1, 0.1), (0, 0.1), (-0.1, 0), (0, 0), (360, 360), (359.9, 360), (359.9, 359.99), (0.01, 0.1),
-         (0.017, 0.1), (0.016664, 0.016664), (0.016666666666666666, 0.016666666666666666), (-180, -180), (180, 180),
-         (-180, -179.9), (179.9, 180), (170, 190), (190, 200), (-170, -160), (-180, 180), (0, 360), (0, 359.99),
-         (0.02, 359.98), (-179.99, 179.99), (100, 100), (100.0123, 100.0123), (-20, 10)]
+# lon0, lon1 -> west end and width, written out from the specification.
+ARCS = [
+    # either order, up to 180 degrees
+    (120, 125, 120, 5), (125, 120, 120, 5), (-10, 10, -10, 20), (10, -10, -10, 20), (-0.1, 0.1, -0.1, 0.2),
+    (0, 180, 0, 180), (180, 0, 0, 180), (256.1, 76.1, 76.1, 180), (90, -90, -90, 180), (360, 180, 180, 180),
+    # reversed and further apart: eastward across 0 or 180
+    (350, 10, 350, 20), (359.99, 0.01, 359.99, 0.02), (360, 10, 360, 10), (360, 0.01, 360, 0.01),
+    (170, -170, 170, 20), (179, -179, 179, 2), (179.99, -179.99, 179.99, 0.02), (170, -180, 170, 10),
+    (180, -179.99, 180, 0.01), (180.001, 0, 180.001, 179.999), (256.101, 76.1, 256.101, 179.999),
+    (256.099, 76.1, 76.1, 179.999), (359.9999, 0, 359.9999, 0.0001),
+    # forward: as given, however wide
+    (170, 190, 170, 20), (-170, 170, -170, 340), (10, 350, 10, 340), (0, 359.99, 0, 359.99),
+    (0, 360, 0, 360), (-180, 180, -180, 360),
+    # one longitude
+    (0, 0, 0, 0), (360, 360, 360, 0), (-180, -180, -180, 0), (180, 180, 180, 0), (0.0, -0.0, 0, 0),
+]
+MIXED = [(-10, 190), (190, -10), (-10, 350), (359.9, -0.1), (-180, 360), (360, -180), (-1e-9, 180.001)]
+REVERSED_CIRCLE = [(360, 0), (360, -0.0), (180, -180)]
 
+
+@pytest.mark.parametrize("lon0, lon1, west, width", ARCS)
+def test_bbox_arc_follows_the_specification(lon0, lon1, west, width):
+    got_west, got_east = SA.bbox_arc(lon0, lon1)
+    assert got_west == west and got_east - got_west == pytest.approx(width, abs=1e-9)
+
+
+def test_bbox_arc_for_every_pair_of_whole_degrees():
+    """Exact integers. Forward pairs keep their span; a reversed pair is the
+    short way between the two meridians."""
+    for low in (-180, 0):
+        for lon0 in range(low, low + 361, 4):
+            for lon1 in range(low, low + 361, 3):
+                if lon0 - lon1 == 360:
+                    with pytest.raises(ValueError, match="full circle"):
+                        SA.bbox_arc(lon0, lon1)
+                    continue
+                west, east = SA.bbox_arc(lon0, lon1)
+                assert {west % 360, east % 360} == {lon0 % 360, lon1 % 360}
+                if lon0 <= lon1:
+                    assert (west, east) == (lon0, lon1)
+                else:
+                    apart = abs(math.remainder(lon0 - lon1, 360))
+                    assert east - west == apart <= 180
+                    if apart == 180:
+                        assert (west, east) == (lon1, lon0)
+
+
+def test_bbox_arc_at_180_degrees_ignores_rounding():
+    seen = set()
+    for tenths in range(0, 1801):
+        lon1, lon0 = tenths / 10, (tenths + 1800) / 10
+        seen.add(lon0 - lon1 > 180)
+        assert SA.bbox_arc(lon0, lon1) == (lon1, lon0)
+        if lon0 + 1e-6 <= 360:
+            assert SA.bbox_arc(lon0 + 1e-6, lon1)[0] == lon0 + 1e-6
+    assert seen == {True, False}                        # rounding did go both ways
+
+
+@pytest.mark.parametrize("lon0, lon1", MIXED + REVERSED_CIRCLE)
+def test_ambiguous_bbox_longitudes_are_rejected(client, no_selection, lon0, lon1):
+    for lat1 in (10, 14):
+        r = client.get("/api/tide", params={"lon0": lon0, "lon1": lon1, "lat0": 10, "lat1": lat1})
+        assert r.status_code == 400
+        want = "same longitude convention" if (lon0, lon1) in MIXED else "lon0=0&lon1=360 or lon0=-180&lon1=180"
+        assert want in r.json()["detail"]
+
+
+# ---------- /api/tide bbox: which nodes ----------
 
 @pytest.fixture(scope="module")
 def tpxo_adapter():
     return _adapter(LON)
 
 
-@pytest.mark.parametrize("west, east", BOXES)
-def test_bbox_covers_exactly_the_requested_arc(tpxo_adapter, west, east):
-    expected = arc_nodes(LON, west, east) or [nearest(LON, west)]
-    for sample in (1, 5):
-        got = tpxo_adapter.bbox_indices(west, east, 0, 0, sample=sample, halo=TOL)[1]
+@pytest.mark.parametrize("lon0, lon1, west, width", ARCS + [
+    (0.01, 0.1, 0.01, 0.09), (0.017, 0.1, 0.017, 0.083), (0.02, 359.98, 0.02, 359.96), (100.0123, 100.0123, 100.0123, 0),
+    (-179.99, 179.99, -179.99, 359.98), (0.05, 359.96, 0.05, 359.91)])
+def test_bbox_covers_exactly_the_requested_arc(tpxo_adapter, lon0, lon1, west, width):
+    west = west - 360 if west > 180 else west           # keeps the reference within its turns
+    expected = arc_nodes(LON, west, west + width)
+    assert len(expected) == len(set(expected))
+    for sample in (1, 5, 7):
+        got = tpxo_adapter.bbox_indices(*SA.bbox_arc(lon0, lon1), 0, 0, sample=sample, halo=TOL)[1]
         assert got.tolist() == expected[::sample]
 
 
+def test_bbox_ends_agree_with_the_nearest_node_in_the_seam_cell(tpxo_adapter):
+    ends = np.unique(np.concatenate([np.linspace(-0.05, 0.05, 41), [0.016664, 0.016665, 1 / 60, 0.0166626, 0.0166646]]))
+    near = tpxo_adapter.nearest_lon(ends, TOL, default_tol=True)
+    axis = [x + turn for turn in (-360, 0) for x in LON]
+    for x, i in zip(ends, near):
+        for other in (x, x + 0.004, x + 0.1, x + 3):    # x as the west end, then as the east end
+            for west, east, position in ((x, other, 0), (2 * x - other, x, -1)):
+                got = tpxo_adapter.bbox_indices(west, east, 0, 0, halo=TOL)[1].tolist()
+                inside = [k % len(LON) for k, node in enumerate(axis) if west <= node <= east]
+                assert i in got and len(got) == len(set(got)) and set(inside) <= set(got)
+                assert circular(LON[got[position]], x) <= 0.0166688
+    # Not a wider halo elsewhere: 1e-6 beyond the halo of an ordinary node is outside.
+    for k in (FIRST + 1, 5000, LAST - 1):
+        edge = LON[k] + TOL + 1e-6
+        assert tpxo_adapter.bbox_indices(edge, edge + 1, 0, 0, halo=TOL)[1][0] == k + 1
+        assert tpxo_adapter.bbox_indices(LON[k] - 1, LON[k] - TOL - 1e-6, 0, 0, halo=TOL)[1][-1] == k - 1
+
+
+# Two spellings of one arc, and the arc.
+EQUIVALENT = [((170, -170), (170, 190), (170, 190)), ((350, 10), (-10, 10), (-10, 10)),
+              ((179, -179), (179, 181), (179, 181)), ((359.99, 0.01), (-0.01, 0.01), (-0.01, 0.01)),
+              ((360, 10), (0, 10), (0, 10))]
+
+
+def _box(client, lon0, lon1, lat0=8, lat1=10, sample=1, **params):
+    return client.get("/api/tide", params={"lon0": lon0, "lon1": lon1, "lat0": lat0, "lat1": lat1,
+                                           "sample": sample, "start": "2023-07-25", **params})
+
+
+def _signed(nodes):
+    return [LON[i] - 360 if LON[i] > 180 else LON[i] for i in nodes]
+
+
+@pytest.mark.parametrize("given, same, arc", EQUIVALENT)
+@pytest.mark.parametrize("sample", [1, 5, 7])
+def test_bbox_endpoint_across_the_seam_and_180(client, given, same, arc, sample):
+    r = _box(client, *given, sample=sample)
+    nodes = arc_nodes(LON, *arc)[::sample]
+    rows = [8.0] if sample > 1 else [8.0, 10.0]
+    assert r.status_code == 200
+    assert r.json()["longitude"] == pytest.approx(_signed(nodes) * len(rows), abs=1e-9)
+    assert r.json()["latitude"] == [y for y in rows for _ in nodes]
+    assert _box(client, *same, sample=sample).content == r.content
+    assert _box(client, *given, lat0=10, lat1=8, sample=sample).content == r.content
+    # Row 40N has an invalid node next to 0: omitted, not zero.
+    masked = _box(client, *given, lat0=39.98, lat1=40.02, sample=sample).json().get("longitude", [])
+    assert masked == pytest.approx(_signed([i for i in nodes if i != INVALID[1]]), abs=1e-9)
+
+
 @pytest.mark.parametrize("west, east", [(-0.1, 0.1), (0, 0.1), (0, 0), (359.9, 360), (179.9, 180), (190, 190.2)])
-def test_bbox_endpoint_returns_the_arc(client, west, east):
-    def get(a, b):
-        return client.get("/api/tide", params={"lon0": a, "lon1": b, "lat0": 10, "lat1": 12, "sample": 1,
-                                               "start": "2023-07-25"})
-    r = get(west, east)
-    nodes = arc_nodes(LON, west, east)
-    signed = [LON[i] - 360 if LON[i] > 180 else LON[i] for i in nodes]
-    assert r.json()["longitude"] == pytest.approx(signed * 2, abs=1e-9)
-    assert r.json()["latitude"] == [10.0] * len(nodes) + [12.0] * len(nodes)
-    assert get(east, west).content == r.content         # the two ends may be given in either order
+def test_bbox_ends_in_either_order_up_to_180_degrees(client, west, east):
+    r = _box(client, west, east)
+    nodes = arc_nodes(LON, west - 360, east - 360) if west > 180 else arc_nodes(LON, west, east)
+    assert r.json()["longitude"] == pytest.approx(_signed(nodes) * 2, abs=1e-9)
+    assert _box(client, east, west).content == r.content
+
+
+def test_swapping_the_ends_of_a_wide_bbox_gives_the_other_side(client):
+    wide, narrow = (_box(client, *ends, lat0=10, lat1=10).json()["longitude"] for ends in ((10, 350), (350, 10)))
+    assert wide == pytest.approx(_signed(arc_nodes(LON, 10, 350)), abs=1e-9)
+    assert narrow == pytest.approx(_signed(arc_nodes(LON, -10, 10)), abs=1e-9)
 
 
 def test_bbox_data_follow_the_indices_across_the_seam(tpxo_adapter):
-    sub, cells = QP.plan_bbox(tpxo_adapter, -0.1, 0.1, 0, 1 / 30, sample=2, halo=TOL)
-    hc = np.asarray(tpxo_adapter.hc(sub, "z"))[..., 0]
-    assert cells == 4 and [_node(x.real, x.imag) for x in hc.ravel()] == [
-        (0, i) for i in arc_nodes(LON, -0.1, 0.1)[::2]]
+    for west, east in ((-0.1, 0.1), (359.9, 360.1), (0.016664, 0.1)):
+        for sample in (1, 2, 5):
+            sub, cells = QP.plan_bbox(tpxo_adapter, west, east, 0, 1 / 30, sample=sample, halo=TOL)
+            hc = np.asarray(tpxo_adapter.hc(sub, "z"))[..., 0]
+            columns = arc_nodes(LON, west - 360 * (west > 180), east - 360 * (west > 180))[::sample]
+            rows = [0, 1][::sample]
+            assert [_node(x.real, x.imag) for x in hc.ravel()] == [(j, i) for j in rows for i in columns]
+            assert cells == len(rows) * len(columns)
 
+
+# ---------- /api/tide: point or bbox ----------
+
+@pytest.mark.parametrize("lon0, lon1", [
+    (179.99, -179.99), (-179.99, 179.99), (359.99, 0.01), (0.01, 359.99), (0.01, -0.01), (-0.01, 0.01), (120.02, 120)])
+def test_a_bbox_under_one_cell_is_the_point_lon0_lat0(client, predicted, lon0, lon1):
+    r = _box(client, lon0, lon1, lat0=10.01, lat1=9.99, end="2023-07-25T03")
+    wide = lon1 - lon0 > 1                              # forward pairs keep their 359.98 degrees
+    assert len(r.json()["time"]) == (1 if wide else 4)
+    assert predicted == ([] if wide else [(int(np.argmin(np.abs(LAT - 10))), nearest(LON, lon0))])
+
+
+@pytest.mark.parametrize("extra", [{"lon1": 190}, {"lon1": -180}, {"lat1": 40}])
+def test_one_end_alone_is_a_point_query(client, predicted, extra):
+    r = client.get("/api/tide", params={"lon0": -10, "lat0": 10, "start": "2023-07-25", "end": "2023-07-25T03", **extra})
+    assert r.status_code == 200 and len(r.json()["z"]) == 4
+    assert predicted == [(int(np.argmin(np.abs(LAT - 10))), nearest(LON, -10))]
+
+
+# ---------- /api/tide bbox: limits ----------
 
 @pytest.fixture
 def planned(client, monkeypatch):
@@ -429,26 +614,29 @@ def planned(client, monkeypatch):
     return get
 
 
-def test_bbox_area_limit_uses_the_width_as_given(planned):
-    for given, used in (((-180, 180, -60, 60), (-180, -135, -60, -15)), ((0, 360, -60, 60), (0, 45, -60, -15)),
-                        ((-180, 180, 0, 5), (-180, 180, 0, 5)), ((300, 360, 0, 50), (300, 345, 0, 45)),
-                        ((350, 360, 0, 50), (350, 360, 0, 50)), ((10, 30, -60, 60), (10, 30, -60, -15)),
-                        ((170, -170, 0, 4), (-170, 170, 0, 4)),
-                        ((0, 0, -88, 88), (0, 0, -88, 88))):
+def test_bbox_area_limit_cuts_eastward_from_the_west_end(planned):
+    for given, used in (
+            # across 180 or 0
+            ((170, -170, 0, 10), (170, 190, 0, 10)), ((350, 50, 0, 41), (350, 395, 0, 41)),
+            ((150, -150, 0, 41), (150, 195, 0, 41)), ((150, -150, 41, 0), (150, 195, 0, 41)),
+            ((170, -170, -60, 60), (170, 190, -60, -15)),
+            # full or nearly full circle
+            ((-180, 180, -60, 60), (-180, -135, -60, -15)), ((0, 360, -60, 60), (0, 45, -60, -15)),
+            ((-180, 180, 0, 5), (-180, 180, 0, 5)), ((-170, 170, 0, 4), (-170, 170, 0, 4)),
+            ((0, 359.99, 0, 50), (0, 45, 0, 45)),
+            # ordinary
+            ((300, 360, 0, 50), (300, 345, 0, 45)), ((350, 360, 0, 50), (350, 360, 0, 50)),
+            ((10, 30, -60, 60), (10, 30, -60, -15)), ((0, 0, -88, 88), (0, 0, -88, 88))):
         assert planned(*given) == (400, "stop", used)
 
 
-@pytest.mark.parametrize("lon0, lon1", [(-10, 350), (-10, 190), (359.9, -0.1), (-180, 360)])
-def test_bbox_refuses_mixed_longitude_conventions(planned, lon0, lon1):
-    status, detail, used = planned(lon0, lon1, 0, 4)
-    assert status == 400 and "same longitude convention" in detail and used is None
-
-
-def test_full_circle_is_capped_before_any_read(client, no_selection, monkeypatch):
+@pytest.mark.parametrize("lon0, lon1, cells", [
+    (-180, 180, 10800), (0, 360, 10800), (0, 359.99, 10800), (170, -170, 601), (350, 10, 601), (100, 110, 301)])
+def test_the_cap_is_applied_before_any_read(client, no_selection, monkeypatch, lon0, lon1, cells):
     import src.config as config
-    monkeypatch.setattr(config, "MAX_BBOX_CELLS", 10799)
-    r = client.get("/api/tide", params={"lon0": -180, "lon1": 180, "lat0": 10, "lat1": 11, "sample": 1})
-    assert r.status_code == 400 and "10800 output cells" in r.json()["detail"]
+    monkeypatch.setattr(config, "MAX_BBOX_CELLS", cells - 1)
+    r = _box(client, lon0, lon1, lat0=10, lat1=11)
+    assert r.status_code == 400 and f"{cells} output cells" in r.json()["detail"]
 
 
 # ---------- the real stores ----------
@@ -466,13 +654,43 @@ def test_real_store(name):
     lons = np.concatenate([np.arange(-180, 180, 2), [float(x) for x in QUERIES]])
     expected = np.array([nearest(LON, x) for x in lons])
     # The global grid by index, then the values along one parallel.
-    grid = adapter.sel_points(np.tile(lons, len(lats)), np.repeat(lats, len(lons)), TOL)
+    grid = adapter.sel_points(np.tile(lons, len(lats)), np.repeat(lats, len(lons)), TOL, default_tol=True)
     assert np.array_equal(grid[adapter.lon_name].values, np.tile(adapter.lon[expected], len(lats)))
     j = int(np.argmin(np.abs(adapter.lat + 30)))
-    hc = np.ma.filled(adapter.hc(adapter.sel_points(lons, [-30] * len(lons), TOL, ["m2"]), "z"), np.nan)[:, 0]
+    hc = np.ma.filled(adapter.hc(adapter.sel_points(lons, [-30] * len(lons), TOL, ["m2"], True), "z"), np.nan)[:, 0]
     if name == "tpxo10":
         value = 1e-3 * (raw["z_Re"].oindex[j, expected, m2] + 1j * raw["z_Im"].oindex[j, expected, m2])
         value[raw["z_flag"].oindex[j, expected] == SA.FLAG_INVALID] = np.nan
     else:
         value = raw["z_amp"].oindex[j, expected, m2] * np.exp(-1j * np.deg2rad(raw["z_ph"].oindex[j, expected, m2]))
     assert np.allclose(hc, value, rtol=0, atol=1e-9, equal_nan=True) and np.isfinite(hc).sum() > 100
+
+
+@pytest.mark.parametrize("lat0, lat1", [(-0.2, 0.0), (51.4, 51.5)])     # both cross land
+@pytest.mark.parametrize("name", ["tpxo10", "tpxo9"])
+def test_real_store_bbox_across_the_seam_and_180(name, lat0, lat1):
+    path = ROOT / "data" / f"{name}.zarr"
+    if not path.exists():
+        pytest.skip(f"{name}.zarr not present")
+    adapter = SA.open_store(str(path))
+    raw = zarr.open(str(path), "r")
+    m2 = adapter.constituents.index("m2")
+    nulls = values = 0
+    rows = np.flatnonzero((adapter.lat >= lat0 - TOL) & (adapter.lat <= lat1 + TOL))
+    for given, same, (west, east) in EQUIVALENT:
+        for sample in (1, 5, 7):
+            subs = [QP.plan_bbox(adapter, *SA.bbox_arc(*pair), lat0, lat1, sample, ["m2"], TOL)[0]
+                    for pair in (given, same)]
+            columns = np.array(arc_nodes(LON, west, east)[::sample])
+            for sub in subs:
+                assert np.array_equal(sub[adapter.lon_name].values, adapter.lon[columns])
+                hc = np.ma.filled(adapter.hc(sub, "z"), np.nan)[..., 0]
+                at = (rows[::sample], columns, m2)
+                if name == "tpxo10":
+                    value = 1e-3 * (raw["z_Re"].oindex[at] + 1j * raw["z_Im"].oindex[at])
+                    value[raw["z_flag"].oindex[at[:2]] == SA.FLAG_INVALID] = np.nan
+                else:
+                    value = raw["z_amp"].oindex[at] * np.exp(-1j * np.deg2rad(raw["z_ph"].oindex[at]))
+                assert np.allclose(hc, value, rtol=0, atol=1e-9, equal_nan=True)
+                nulls, values = nulls + np.isnan(hc).sum(), values + np.isfinite(hc).sum()
+    assert nulls > 0 and values > 0

@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from src.model_utils import get_tide_time, get_tide_series, get_tide_map
 import src.config as config
 from src import store_adapter
-from src.store_adapter import COORDINATE_ERROR, get_zarr_path, valid_lonlat
+from src.store_adapter import COORDINATE_ERROR, bbox_arc, get_zarr_path, valid_lonlat
 from src.query_planner import plan_bbox, get_max_bbox_cells, BboxCapError, EmptyBboxError
 from src.tide_forecast import forecast_router
 
@@ -84,15 +84,19 @@ async def custom_swagger_ui_html():
 
 ### Global variables: config.py ###
 
-BBOX_LONGITUDE_ERROR = ("lon0 and lon1 must use the same longitude convention: both in "
-                        "[-180, 180] or both in [0, 360].")
-
-
 def check_lonlat(lon, lat):
     """HTTP 400 unless all are finite and in range: longitude [-180, 360],
     latitude [-90, 90]. Nothing is clipped."""
     if not valid_lonlat(lon, lat):
         raise HTTPException(status_code=400, detail=COORDINATE_ERROR)
+
+
+def resolve_tolerance(tol):
+    """(tolerance in degrees, whether it is the default). Half a grid cell
+    unless the user gave a positive value, which is capped at 0.25 degree."""
+    if tol is None or tol <= 0:
+        return 0.5*config.gridSz, True
+    return min(tol, 7.5*config.gridSz), False
 
 
 def tide_to_output(tide, lon, lat, dtime, variables, mode="time", absmax=-1):
@@ -278,25 +282,22 @@ async def get_tide(
                  [lat0] if lat1 is None else [lat0, lat1])
 
     try:
-        if lon1 is None or lat1 is None or (lon0 == lon1 and lat0 == lat1) or (abs(lat1 - lat0) < config.gridSz and abs(lon1 - lon0) < config.gridSz):
-            # Only one point, no date range limitation
-            findNear = False
-            if 'nearest' in mode:
-                findNear = True
+        # A bbox under one cell in both directions is a point: its longitudes
+        # are resolved first, so 179.99 to -179.99 is 0.02 degrees wide.
+        is_point = lon1 is None or lat1 is None
+        if not is_point:
+            west, east = bbox_arc(lon0, lon1)
+            is_point = abs(lat1 - lat0) < config.gridSz and east - west < config.gridSz
 
-            if tol not in [np.nan, None] or findNear:
-                findNear = True
-                if tol in [np.nan, None] or tol <= 0:
-                    tol = 0.5*config.gridSz
-                elif tol > 7.5*config.gridSz:
-                    tol = 7.5*config.gridSz
-            else:
-                tol = 0.5*config.gridSz
+        if is_point:
+            # Only one point, no date range limitation
+            tol, default_tol = resolve_tolerance(tol)
 
             # v0.3.0 Stage 3: nearest-point selection + per-variable hc via
             # the adapter; the prediction core (get_tide_series) is unchanged.
             try:
-                dsub = config.adapter.sel_point(lon0, lat0, tol, constituents=cons)
+                dsub = config.adapter.sel_point(
+                    lon0, lat0, tol, constituents=cons, default_tol=default_tol)
             except KeyError as exc:
                 raise HTTPException(
                     status_code=400,
@@ -319,14 +320,10 @@ async def get_tide(
             # Bounding box
             if lat1 < lat0:
                 lat0, lat1 = lat1, lat0
-            if lon1 < lon0:
-                lon0, lon1 = lon1, lon0
+            lon0, lon1 = west, east
 
-            if lon0 < 0 and lon1 > 180:
-                raise HTTPException(status_code=400, detail=BBOX_LONGITUDE_ERROR)
-
-            # The width is taken from the longitudes as given, before any
-            # wrapping: -180..180 and 0..360 are the full circle.
+            # The width is that of the arc, which may cross 0 or 180: east can
+            # exceed 360, and -180..180 and 0..360 are the full circle.
             lon_range = lon1 - lon0
             lat_range = lat1 - lat0
             area_range = lon_range * lat_range
@@ -747,26 +744,15 @@ async def get_tide_const(
     if onlyOnePt:
         mode = mode + ',onlyOnePt'
 
-    findNear = False
-    if 'nearest' in mode:
-        findNear = True
-
-    if tol not in [np.nan, None] or findNear:
-        findNear = True
-        if tol in [np.nan, None] or tol <= 0:
-            tol = 0.5*config.gridSz
-        elif tol > 7.5*config.gridSz:
-            tol = 7.5*config.gridSz
-    else:
-        tol = 0.5*config.gridSz
-
+    tol, default_tol = resolve_tolerance(tol)
 
     # v0.3.0 Stage 3: vectorized point-paired (NOT Cartesian) nearest
     # selection via the adapter — the /api/tide/const access pattern. Used
     # for both single- and multi-point requests (this is NOT a bbox/map
     # query and is never routed through plan_bbox).
     try:
-        dsub = config.adapter.sel_points(loni, lati, tol, constituents=cons)
+        dsub = config.adapter.sel_points(
+            loni, lati, tol, constituents=cons, default_tol=default_tol)
     except KeyError as exc:
         raise HTTPException(
             status_code=400,
