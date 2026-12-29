@@ -187,12 +187,12 @@ def _query_example(value):
 @app.get("/api/tide", tags=["Tide"], summary="Query tide height and tidal current")
 async def get_tide(
     lon0: float = Query(...,
-                        description="Longitude of a point, or minimum longitude of a bbox, in [-180, 180] or [0, 360] (270 = -90).",
+                        description="Longitude of a point, or one end of a bbox, in [-180, 180] or [0, 360] (270 = -90).",
                         json_schema_extra=_query_example(-157.86453)),
     lat0: float = Query(..., description="Minimum latitude, range: [-90, 90]",
                         json_schema_extra=_query_example(21.303333)),
     lon1: Optional[float] = Query(
-        None, description="Maximum longitude for bbox/map queries, in the same convention as lon0. Use [0, 360] to cross 180, e.g. lon0=170&lon1=190; lon0 and lon1 are otherwise taken as min and max."),
+        None, description="Other end of a bbox, in the same convention as lon0. lon0 < lon1 is used as given; lon0 > lon1 means the shorter way, at most 180 degrees: 170 to -170 crosses 180, 350 to 10 crosses 0, and 125 to 120 equals 120 to 125."),
     lat1: Optional[float] = Query(
         None, description="Maximum latitude for bbox/map queries, range: [-90, 90]"),
     start: Optional[str] = Query(
@@ -210,7 +210,7 @@ async def get_tide(
         json_schema_extra=_query_example("truncate")),
     tol: Optional[float] = Query(
         None,
-        description="Nearest-point tolerance in degrees. Default 1/60 degree (half grid cell); maximum 0.25 degree."),
+        description="Nearest-point tolerance in degrees. Default half a grid cell (1/60 degree); a given positive value is a strict limit, at most 0.25 degree."),
     append: Optional[str] = Query(
         None, description="Comma-separated fields. Default `z`. Allowed fields: z,u,v. Invalid/missing model cells are omitted; all-missing requests return {}.",
         json_schema_extra=_query_example("z")),
@@ -227,6 +227,8 @@ async def get_tide(
     * Units: z tide height is cm; u and v tidal-current components are cm/s.
     * Large maps are capped at MAX_BBOX_CELLS=500000 after applying sample.
     * Longitudes may be in [-180, 180] or [0, 360]; other or non-finite coordinates return HTTP 400. Output longitudes are the model grid in (-180, 180].
+    * Bbox longitudes: `lon0=170&lon1=-170` (20 degrees across 180), `lon0=350&lon1=10` (20 degrees across 0), `lon0=-170&lon1=170` (340 degrees, as given), `lon0=0&lon1=360` or `lon0=-180&lon1=180` (full circle). A reversed full circle, or one longitude below 0 with the other above 180, returns HTTP 400.
+    * A bbox over 45 degrees in both directions, or over 2025 square degrees, is cut to the first 45 degrees eastward and northward; the full circle is no exception.
     """
 
     if append is None:
@@ -655,7 +657,7 @@ async def get_tide_const(
         json_schema_extra=_query_example("row")),
     tol: Optional[float] = Query(
         None,
-        description="Nearest-point tolerance in degrees. Default 1/60 degree (half grid cell); maximum 0.25 degree."),
+        description="Nearest-point tolerance in degrees. Default half a grid cell (1/60 degree); a given positive value is a strict limit, at most 0.25 degree."),
     append: Optional[str] = Query(
         None, description="Comma-separated fields. Default `z`. Allowed fields: z,u,v. z constants are tide height; u/v constants are current components.",
         json_schema_extra=_query_example("z,u,v")),

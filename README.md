@@ -29,7 +29,18 @@
 * API v1.1 uses TPXO10-atlas-v2 by default. TPXO9-atlas-v5 is deprecated.
 * TPXO10 reclassifies coastlines at model grid nodes. Some cells that TPXO9 previously served by extrapolation may now return no value.
 * Longitudes may be in [-180, 180] or [0, 360] (270 is the same as -90, and 360 as 0). Coordinates outside these ranges, latitudes beyond ±90, and non-finite values return HTTP 400 instead of being moved to the nearest limit.
-* For a bbox, `lon0` and `lon1` are the minimum and maximum longitude in one convention. To cross 180°, use [0, 360], e.g. `lon0=170&lon1=190`; to cross 0°, use [-180, 180], e.g. `lon0=-10&lon1=10`. Mixing the two (one below 0 and the other above 180) returns HTTP 400.
+* For a bbox, `lon0` < `lon1` is used as given, however wide. If `lon0` > `lon1`, the bbox is the shorter way between them, never more than 180°:
+
+| `lon0`, `lon1` | Longitudes | Width |
+|---|---|---|
+| 170, -170 (or 170, 190) | 170°E eastward to 170°W, across 180° | 20° |
+| 350, 10 (or -10, 10) | 10°W eastward to 10°E, across 0° | 20° |
+| 125, 120 | 120°E to 125°E, as for 120, 125 | 5° |
+| -170, 170 | 170°W eastward to 170°E, across 0° | 340° |
+| 0, 360 or -180, 180 | full circle | 360° |
+
+* A reversed full circle (360, 0 or 180, -180) and mixed conventions (one longitude below 0 and the other above 180) return HTTP 400.
+* A wide bbox, the full circle included, need not return its whole range: if it is over 45° in both directions or over 2025 square degrees, only the first 45° eastward and northward are returned, and `sample` and the cell cap apply as well.
 * `/api/tide` returns z tide height in cm; u and v tidal-current components are cm/s.
 * Large bbox map requests are capped after applying `sample`; increase `sample` or shrink the bbox if the API returns a cell-count error.
 

@@ -75,7 +75,9 @@ Pass longitudes to the adapter as the user gave them, in [-180, 180] or
 [0, 360]: `sel_point`, `sel_points`, and `bbox_indices` treat the store
 longitudes as a circle. No node is at 0 or 360 in the TPXO stores (the nearest
 is 359.999996), so never clip, wrap, or nudge a longitude in a handler, and
-reject bad input with `valid_lonlat()`.
+reject bad input with `valid_lonlat()`. Only `bbox_arc()` decides which way
+round a bbox goes; call it before anything that uses the width. Pass
+`default_tol=True` only for the default tolerance, never for a user's `tol`.
 TPXO10 store reads use the direct adapter path (`chunks=None`). The Tide API
 does not create a Dask client or submit Dask tasks. Dask remains available in
 the separate `dask-tools` dependency group for benchmarks and local
