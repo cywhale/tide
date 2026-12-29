@@ -17,7 +17,7 @@ import src.config as config
 from src import store_adapter
 from src.store_adapter import COORDINATE_ERROR, bbox_arc, get_zarr_path, valid_lonlat
 from src.query_planner import plan_bbox, get_max_bbox_cells, BboxCapError, EmptyBboxError
-from src.tide_forecast import forecast_router
+from src.tide_forecast import NO_STORE, forecast_router
 
 
 def generate_custom_openapi():
@@ -202,26 +202,28 @@ def _ordered_valid_tokens(text: str, allowed) -> list:
 
 
 def query_times(start: Optional[str], end: Optional[str]):
-    """The first and last time of a query. Both use the same current time."""
+    """The first and last time of a query, and whether its reply may be cached:
+    only if both are fixed moments. Both use the same current time."""
     now = datetime.now(timezone.utc).replace(tzinfo=None)
 
     def parse(name, text):
         try:
-            return parse_query_time(text, now)[0]
+            return parse_query_time(text, now)
         except (ValueError, OverflowError) as exc:
             raise invalid(name) from exc
 
     def invalid(name):
         return HTTPException(status_code=400, detail=f"Invalid {name} datetime format")
 
-    first = pd.Timestamp(now) if start is None else parse("start", start)
+    first, fixed = (pd.Timestamp(now), False) if start is None else parse("start", start)
     if end is None:
-        return first, first
-    last = parse("end", end)
+        return first, first, fixed
+    last, end_fixed = parse("end", end)
     try:
-        return query_span(first, last, timedelta(days=config.timeLimit))
+        span = query_span(first, last, timedelta(days=config.timeLimit))
     except ValueError as exc:       # the later one does not fit; see query_span()
         raise invalid("start" if first > last else "end") from exc
+    return *span, fixed and end_fixed
 
 
 def _query_example(value):
@@ -307,7 +309,7 @@ async def get_tide(
             raise HTTPException(
                 status_code=400, detail="Invalid constituents. Allowed constituents are 'q1','o1','p1','k1','n2','m2','s1','s2','k2','m4','ms4','mn4','2n2','mf','mm'")
 
-    start_date, end_date = query_times(start, end)
+    start_date, end_date, cacheable = query_times(start, end)
 
     if sample is None or sample <= 0:
         sample = 5
@@ -393,7 +395,7 @@ async def get_tide(
                              output_mode + ',truncate' if 'truncate' in mode else output_mode,
                              # output_mode + ',truncate' if 'truncate' in mode and output_mode == 'map' else output_mode,
                              absmax=10000.0)
-        return ORJSONResponse(content=jsonable_encoder(out))
+        return ORJSONResponse(content=jsonable_encoder(out), headers=None if cacheable else NO_STORE)
         #else:
         #    out = tide_to_output(tide, dsub.coords['lon'].values, dsub.coords['lat'].values, variables, 'dataframe')
         #    return ORJSONResponse(content=out.to_dicts())

@@ -1,7 +1,8 @@
-"""/api/tide/forecast (v0.3.6): time zones, dates, and events in zones that are
-not whole hours. No request leaves the machine.
+"""/api/tide/forecast (v0.3.6): time zones, dates, events in zones that are not
+whole hours, and what may be kept of a USNO reply. No request leaves the machine.
 """
 import copy
+import math
 from datetime import datetime, timedelta
 
 import pytest
@@ -10,9 +11,12 @@ import requests
 import src.tide_forecast as tf
 from test_api_golden_rollback import _build_stores
 
+NO_STORE = ("no-store", "0")
+CACHEABLE = (None, None)
 FORMAT = "Invalid tz format. Use ±HH:MM or numeric hours."
 RANGE = "Invalid tz. It must be between -12:00 and +14:00."
 MISSING = object()
+BELOW = "Object continuously below the Horizon"
 PHASE = {"day": 31, "month": 12, "phase": "Last Quarter", "time": "02:59", "year": 2026}
 DATA = {"closestphase": PHASE, "curphase": "Waning Gibbous", "fracillum": "67%",
         "moondata": [{"phen": "Set", "time": "10:29"}, {"phen": "Rise", "time": "22:47"}],
@@ -23,6 +27,11 @@ def usno(**changes):
     """A complete USNO reply with some fields of `data` changed or removed."""
     data = {**copy.deepcopy(DATA), **changes}
     return {"properties": {"data": {k: v for k, v in data.items() if v is not MISSING}}}
+
+
+def phase(**changes):
+    block = {**PHASE, **changes}
+    return usno(closestphase={k: v for k, v in block.items() if v is not MISSING})
 
 
 class Reply:
@@ -70,6 +79,10 @@ def ask(client, monkeypatch):
     return ask
 
 
+def headers(reply):
+    return reply.headers.get("cache-control"), reply.headers.get("x-accel-expires")
+
+
 # ---------- time zones ----------
 
 @pytest.mark.parametrize("tz, label", [
@@ -80,7 +93,7 @@ def ask(client, monkeypatch):
 ])
 def test_legal_time_zones(ask, tz, label):
     reply = ask(tz=tz)
-    assert reply.status_code == 200
+    assert reply.status_code == 200 and headers(reply) == CACHEABLE
     body = reply.json()
     assert label in body["meta"]["timezone"]
     assert body["days"][0]["local_date"] == f"2026-12-29T00:00:00{label}"
@@ -98,7 +111,7 @@ def test_legal_time_zones(ask, tz, label):
 def test_illegal_time_zones(ask, tz, detail):
     reply = ask(tz=tz)
     assert (reply.status_code, reply.json()) == (400, {"detail": detail})
-    assert ask.calls == []
+    assert ask.calls == [] and headers(reply) == CACHEABLE
 
 
 def test_the_limit_is_for_the_forecast_only(client):
@@ -122,6 +135,13 @@ def test_dates(ask, date, tz, expected):
         assert reply.json() == {"detail": "Invalid date format. Use YYYY-MM-DD."}
 
 
+@pytest.mark.parametrize("date", [None, ""])
+def test_a_forecast_for_today_is_not_cached(ask, date):
+    reply = ask(date=date)
+    assert reply.status_code == 200 and headers(reply) == NO_STORE
+    assert reply.json()["meta"]["status"] == ""
+
+
 # ---------- events ----------
 
 @pytest.mark.parametrize("tz", ["+00:00", "+08:00", "+05:30", "+05:45", "-03:30", "+12:45", "-00:30", "5.51"])
@@ -142,3 +162,103 @@ def test_events_are_where_the_tide_turns(client, ask, tz):
         size = max(abs(value) for value in around)
         assert around[1] == pytest.approx(event["height"], abs=0.01 * size + 0.01)
         assert sign * around[1] > max(sign * around[0], sign * around[2])
+
+
+# ---------- USNO replies ----------
+
+COMPLETE = {
+    "normal": (usno(), 2, 2, 3),
+    "error false beside data": ({**usno(), "error": False}, 2, 2, 3),
+    "polar": (usno(sundata=[{"phen": BELOW, "time": None}], moondata=[{"phen": BELOW, "time": None}]), 0, 0, 3),
+    "empty lists": (usno(sundata=[], moondata=[]), 0, 0, 3),
+    "no phase fields": (usno(closestphase=MISSING, curphase=MISSING, fracillum=MISSING), 2, 2, 0),
+    "phase fields null": (usno(closestphase=None, curphase=None, fracillum=None), 2, 2, 0),
+    "leap day": (phase(year=2028, month=2, day=29), 2, 2, 3),
+}
+INVALID, INCOMPLETE = "USNO status: invalid response", "USNO status: incomplete data"
+RISE, SET = DATA["sundata"]
+BROKEN = {
+    "root list": ([1], 0, 0, 0), "root null": (Reply(None), 0, 0, 0), "root {}": ({}, 0, 0, 0),
+    "root string": ("x", 0, 0, 0), "error": ({"error": "secret-host"}, 0, 0, 0),
+    "error beside data": ({**usno(), "error": "secret-host"}, 0, 0, 0),
+    "properties null": ({"properties": None}, 0, 0, 0), "data null": ({"properties": {"data": None}}, 0, 0, 0),
+    "data list": ({"properties": {"data": []}}, 0, 0, 0), "data {}": ({"properties": {"data": {}}}, 0, 0, 0),
+}
+PARTIAL = {
+    "no moondata": (usno(moondata=MISSING), 2, 0, 3), "moondata null": (usno(moondata=None), 2, 0, 3),
+    "sundata object": (usno(sundata={"a": 1}), 0, 2, 3), "row string": (usno(sundata=["x", RISE]), 1, 2, 3),
+    "row null": (usno(moondata=[None]), 2, 0, 3), "row without phen": (usno(sundata=[{"time": "06:28"}, SET]), 1, 2, 3),
+    "phen null": (usno(sundata=[{"phen": None, "time": "06:28"}]), 0, 2, 3),
+    "phen number": (usno(sundata=[{"phen": 5, "time": "06:28"}]), 0, 2, 3),
+    "row without time": (usno(sundata=[{"phen": "Rise"}]), 0, 2, 3),
+    **{f"time {clock!r}": (usno(sundata=[{"phen": "Rise", "time": clock}, SET]), 1, 2, 3)
+       for clock in ("0b:cd", "25:00", "06:61", 628, "", True, "06:28 ST", "06:28:61", "٠٦:٢٨")},
+    "closestphase string": (usno(closestphase="x"), 2, 2, 2), "closestphase []": (usno(closestphase=[]), 2, 2, 2),
+    "closestphase {}": (usno(closestphase={}), 2, 2, 2), "closestphase no phase": (phase(phase=MISSING), 2, 2, 2),
+    "closestphase time": (phase(time="2x:00"), 2, 2, 2), "closestphase no time": (phase(time=MISSING), 2, 2, 2),
+    "curphase number": (usno(curphase=3), 2, 2, 2), "fracillum number": (usno(fracillum=67), 2, 2, 2),
+    # F9: a wrong type or value is never turned into a date
+    **{f"{name} {value!r}": (phase(**{name: value}), 2, 2, 2)
+       for name, values in {"year": (10**10, 10**30, 0, -1, 10000), "month": (13, 0, -1, 10**30), "day": (32, 0, 10**30)}.items()
+       for value in values},
+    **{f"{name} {value!r}": (phase(**{name: value}), 2, 2, 2)
+       for name in ("year", "month", "day")
+       for value in (True, False, 2.0, 2026.9, math.inf, math.nan, "2", None, [1], {}, MISSING)},
+    "not a leap year": (phase(year=2027, month=2, day=29), 2, 2, 2),
+}
+FAILED = {
+    "HTTP 503": (Reply({}, 503), "USNO status: HTTP 503"),
+    "HTTP 400": (Reply({"error": "secret-host"}, 400), "USNO status: HTTP 400"),
+    "not JSON": (Reply(ValueError), INVALID),
+    "timeout": (requests.Timeout("secret-host"), "USNO status: request failed"),
+    "connection": (requests.ConnectionError("secret-host"), "USNO status: request failed"),
+}
+
+
+def check(ask, answer, status, sun, moon, phase_fields):
+    first, second = ask(answer), ask(answer)
+    for reply in (first, second):
+        assert reply.status_code == 200
+        body = reply.json()
+        [day] = body["days"]
+        assert body["meta"]["status"] == status and "secret-host" not in reply.text
+        assert len(day["tide"]) >= 2        # the tide does not depend on USNO
+        assert (len(day["sun"] or []), len(day["moon"] or [])) == (sun, moon)
+        assert sum(value is not None for value in (day["moonphase"] or {}).values()) == phase_fields
+        assert headers(reply) == (NO_STORE if status else CACHEABLE)
+    assert len(ask.calls) == (2 if status else 1) and len(tf._usno_cache) == (0 if status else 1)
+    return first.json()["days"][0]
+
+
+@pytest.mark.parametrize("name", COMPLETE)
+def test_complete_replies_are_kept(ask, name):
+    answer, *counts = COMPLETE[name]
+    check(ask, answer, "", *counts)
+
+
+@pytest.mark.parametrize("name", [*BROKEN, *PARTIAL])
+def test_incomplete_replies_are_used_but_not_kept(ask, name):
+    answer, *counts = {**BROKEN, **PARTIAL}[name]
+    check(ask, answer, INVALID if name in BROKEN else INCOMPLETE, *counts)
+
+
+@pytest.mark.parametrize("name", FAILED)
+def test_failures_are_not_kept(ask, name):
+    check(ask, *FAILED[name], 0, 0, 0)
+
+
+def test_a_failure_does_not_replace_or_outlive_good_data(ask):
+    assert headers(ask(Reply({}, 503))) == NO_STORE
+    good = ask()
+    assert headers(good) == CACHEABLE and good.json()["meta"]["status"] == ""
+    assert ask(Reply({}, 503)).json() == good.json()       # from memory
+    assert headers(ask(Reply({}, 503), date="2026-12-30")) == NO_STORE
+
+
+def test_the_times_of_a_normal_reply(ask):
+    day = check(ask, usno(), "", 2, 2, 3)
+    assert day["sun"] == [{"phen": "Rise", "time": "2026-12-29T06:28:00+08:00"},
+                          {"phen": "Set", "time": "2026-12-29T17:11:00+08:00"}]
+    assert day["moon"][1] == {"phen": "Rise", "time": "2026-12-29T22:47:00+08:00"}
+    assert day["moonphase"] == {"closestphase": {"time": "2026-12-31T02:59:00+08:00", "phase": "Last Quarter"},
+                                "curphase": "Waning Gibbous", "fracillum": "67%"}

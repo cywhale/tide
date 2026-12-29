@@ -1,5 +1,5 @@
-"""Times in /api/tide queries (v0.3.6): what they mean, how long a series is, and
-the moment that is predicted.
+"""Times in /api/tide queries (v0.3.6): what they mean, how long a series is,
+the moment that is predicted, and which replies may be cached.
 
 Expected values come from integer arithmetic on UTC datetimes, from whole-hour
 predictions (their time conversion did not change), or from figures checked
@@ -25,6 +25,7 @@ STORES = {name: ROOT / "data" / f"{name}.zarr" for name in ("tpxo10", "tpxo9")}
 UTC = timezone.utc
 NOW = datetime(2026, 12, 29, 17, 30, 0, 123456)
 DAY_US = 86400 * 10**6
+NO_STORE = ("no-store", "0")
 
 
 def days(moment):
@@ -40,6 +41,10 @@ def parsed(text):
         return parse_query_time(text, NOW)[0].isoformat()
     except (ValueError, OverflowError):
         return 400
+
+
+def headers(reply):
+    return reply.headers.get("cache-control"), reply.headers.get("x-accel-expires")
 
 
 # ---------- the predicted moment ----------
@@ -205,6 +210,7 @@ def test_errors_name_the_parameter(client, bad):
                          ({"start": bad, "end": bad}, "start")):
         reply = client.get("/api/tide", params={"lon0": 120.1, "lat0": 10.1, **params})
         assert (reply.status_code, reply.json()) == (400, {"detail": f"Invalid {name} datetime format"})
+        assert headers(reply) == (None, None)
 
 
 def test_a_later_time_that_the_first_offset_cannot_express(client):
@@ -228,7 +234,55 @@ def client(tmp_path_factory):
             yield c
 
 
+@pytest.fixture
+def clock(monkeypatch):
+    """The app's current time is NOW; counts how often it is read."""
+    import tide_app
+    reads = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            reads.append(tz)
+            return NOW.replace(tzinfo=UTC)
+    monkeypatch.setattr(tide_app, "datetime", Clock)
+    return reads
+
+
+POINT = {"lon0": 120.1, "lat0": 10.1}
+INVALID_POINT = {"lon0": 120.1, "lat0": 10 + 2 / 30}
 BBOX = {"lon0": 120, "lon1": 120.2, "lat0": 10, "lat1": 10.2, "sample": 1}
+FIXED = "2026-12-29T06:10:00.000Z"
+
+
+@pytest.mark.parametrize("where", [POINT, INVALID_POINT, BBOX])
+@pytest.mark.parametrize("times, cacheable, first", [
+    ({"start": FIXED}, True, "2026-12-29T06:10:00+00:00"),
+    ({"start": FIXED, "end": "2026-12-29T14:30+08:00"}, True, "2026-12-29T06:10:00+00:00"),
+    ({"start": "2026-12-29T14:10 08:00"}, True, "2026-12-29T14:10:00+08:00"),
+    ({}, False, NOW.isoformat()),
+    ({"start": "now"}, False, NOW.isoformat()),
+    ({"start": "today"}, False, NOW.isoformat()),
+    ({"start": "12:00"}, False, "2026-12-29T12:00:00"),
+    ({"start": FIXED, "end": "now"}, False, "2026-12-29T06:10:00+00:00"),
+    ({"end": FIXED}, False, "2026-12-29T06:10:00+00:00"),
+    ({"start": "20261229"}, False, "2026-12-29T00:00:00"),
+])
+def test_only_fixed_times_may_be_cached(client, clock, where, times, cacheable, first):
+    reply = client.get("/api/tide", params={**where, **times})
+    assert reply.status_code == 200 and len(clock) == 1
+    assert headers(reply) == ((None, None) if cacheable else NO_STORE)
+    if where is INVALID_POINT:
+        assert reply.json() == {}
+    else:
+        assert reply.json()["time"][0] == first
+
+
+def test_const_and_errors_keep_their_headers(client):
+    for path, params, status in (("/api/tide/const", {"lon": "120.1", "lat": "10.1"}, 200),
+                                 ("/api/tide", {"lon0": 500, "lat0": 0}, 400)):
+        reply = client.get(path, params=params)
+        assert reply.status_code == status and headers(reply) == (None, None)
 
 
 def test_a_bbox_computes_only_the_earlier_moment(client, monkeypatch):
@@ -255,9 +309,9 @@ def read(text):
     except ValueError:
         return 400
     return value.isoformat(), get_tide_time(value, value)[0][0].hex()
-start, _ = tide_app.query_times(None, None)
+start, _, cacheable = tide_app.query_times(None, None)
 late = abs((datetime.now(timezone.utc).replace(tzinfo=None) - start).total_seconds())
-print(json.dumps([[read(t) for t in json.loads(sys.argv[1])], late < 60]))
+print(json.dumps([[read(t) for t in json.loads(sys.argv[1])], late < 60, cacheable]))
 """
 
 
@@ -269,7 +323,7 @@ def test_the_host_time_zone_does_not_matter():
                              text=True, env={**os.environ, "TZ": tz, "PYTHONDONTWRITEBYTECODE": "1"})
             for tz in ("UTC", "Asia/Taipei", "America/Chicago")]
     replies = [json.loads(run.communicate(timeout=120)[0]) for run in runs]
-    assert replies[0] == replies[1] == replies[2] and replies[0][1:] == [True]
+    assert replies[0] == replies[1] == replies[2] and replies[0][1:] == [True, False]
     assert [r if r == 400 else r[0] for r in replies[0][0]] == [
         "2026-12-29T17:30:00", "2026-12-29T17:30:00", "2026-12-29T12:00:00", "2026-12-29T12:00:00+08:00",
         "2026-12-29T00:00:00", "2026-12-29T06:10:00", "2026-12-29T14:10:00+08:00", 400, 400,
@@ -347,7 +401,7 @@ def test_the_hidy_request(real):
            "&append=z,u,v&mode=truncate")
     reply = real.get(url)
     body = reply.json()
-    assert reply.status_code == 200
+    assert reply.status_code == 200 and headers(reply) == (None, None)
     start = datetime(2026, 12, 29, 6, 10, tzinfo=UTC)
     assert body["time"] == [(start + timedelta(hours=k)).isoformat() for k in range(73)]
     assert body["time"][0] == "2026-12-29T06:10:00+00:00"
