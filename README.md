@@ -27,7 +27,7 @@
 #### Notes
 
 * Times are UTC unless they have an offset: `2026-12-29T14:10:00+08:00` is 06:10 UTC. In a URL, write `+` as `%2B`. An hourly series starts at the exact time given, minutes and seconds included. Send ISO 8601; in JavaScript, use `Date.toISOString()`, not `Date.toString()`. Zone names such as `CST` or `GMT+8` are ambiguous and return HTTP 400.
-* The forecast accepts `tz` from -12:00 to +14:00. Its event times are estimated from hourly values and can differ by some minutes from the exact turn of the tide.
+* The forecast accepts `tz` from -12:00 to +14:00, as `±HH:MM` or numeric hours (8, 5.5), not `+0800`. Its event times are estimated from hourly values and can differ by some minutes from the exact turn of the tide.
 * API v1.1 uses TPXO10-atlas-v2 by default. TPXO9-atlas-v5 is deprecated.
 * TPXO10 reclassifies coastlines at model grid nodes. Some cells that TPXO9 previously served by extrapolation may now return no value.
 * Longitudes may be in [-180, 180] or [0, 360] (270 is the same as -90, and 360 as 0). Coordinates outside these ranges, latitudes beyond ±90, and non-finite values return HTTP 400 instead of being moved to the nearest limit.

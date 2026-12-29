@@ -77,6 +77,9 @@ _OFFSET = re.compile(rf"([+-])({_HOUR}|\d)(?::?({_MINUTE}))?", re.ASCII)
 _AFTER_CLOCK = re.compile(      # what may be an offset: a sign and digits after a time of day
     r"(?:\d:\d{2}(?::\d{2})?|T\d{1,2}(?:\d{2}){0,2}|(?:^|\s)\d{1,2})(?:[.,]\d+)?"
     r"\s?(?:[ap]m?)?\s?([+-][\d:]+)(?!\S)", re.ASCII | re.IGNORECASE)
+_STRAY_OFFSET = re.compile(     # an offset at the start, after a space, or between the date and the time
+    r"(?:^|\s)[+-]\d|(?:\d{4}[+-](?:\d{2}:?\d{2}|\d:\d{2})"
+    r"|(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4}|\d{8})[+-]\d{1,2}(?::?\d{2})?)\s+\d", re.ASCII)
 _TWO_TIMES = re.compile(rf"\d:\d{{2}}.*\s\d{{1,2}}:\d{{2}}|{_DATE}[T ]\d{{2}}\s+\d{{1,2}}:\d{{2}}", re.ASCII)
 _UTC_AND_SIGN = re.compile(r"(?:utc|gmt|(?<![a-z])z)\s*[+-]", re.IGNORECASE)
 _TIME_FIRST = re.compile(r"\d{1,2}:")
@@ -123,22 +126,23 @@ def parse_query_time(text: str, now: datetime) -> tuple[pd.Timestamp, bool]:
 
 
 def _check_offset(text, parsed, names_utc):
-    """The parsed offset must be written in the text: parsers read +08:60 as
-    +09:00, and UTC+8 as -08:00."""
-    written = []
-    for token in _AFTER_CLOCK.findall(text):
-        match = _OFFSET.fullmatch(token)
+    """The parsed offset must be written in the text, and no other: parsers read
+    +08:60 as +09:00, UTC+8 as -08:00, and +09:00+08:00 as +08:00."""
+    written = {}        # offset: the text without it
+    for found in _AFTER_CLOCK.finditer(text):
+        match = _OFFSET.fullmatch(found[1])
         if not match:
             raise ValueError("illegal offset")
         sign, hours, minutes = match.groups()
         offset = timedelta(hours=int(hours), minutes=int(minutes or 0))
-        written.append(-offset if sign == "-" else offset)
+        written[-offset if sign == "-" else offset] = text[:found.start(1)] + text[found.end(1):]
     if parsed is None:
         legal = "+" not in text
     elif names_utc:
         legal = not written and parsed == timedelta(0)
     else:
-        legal = parsed in written
+        rest = written.get(parsed, "+0")
+        legal = not _STRAY_OFFSET.search(rest) and pd.to_datetime(rest).tzinfo is None
     if not legal:
         raise ValueError("ambiguous offset")
 

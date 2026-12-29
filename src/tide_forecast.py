@@ -4,6 +4,7 @@ import re
 import threading
 import time
 from datetime import date as date_cls, datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 
 import numpy as np
@@ -31,8 +32,10 @@ def _reference_text() -> str:
     return REFERENCE_TEXT
 USNO_ENDPOINT = "https://aa.usno.navy.mil/api/rstt/oneday"
 USNO_CACHE_TTL_SECONDS = 6 * 3600  # 6 hours
-TZ_PATTERN = re.compile(r"([+-]?)(\d{1,2}):([0-5]\d)")
-TZ_MINUTES = (-12 * 60, 14 * 60)
+TZ_PATTERN = re.compile(r"([+-]?)(\d{1,2}):([0-5]\d)", re.ASCII)
+# At most two digits before the point: +0800 and +0010 are not hours.
+TZ_HOURS_PATTERN = re.compile(r"[+-]?(?:\d{1,2}(?:\.\d*)?|\.\d+)", re.ASCII)
+TZ_HOURS = (-12, 14)
 CLOCK_PATTERN = re.compile(r"([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?", re.ASCII)
 
 # For a reply that depends on the current time or lacks sun/moon data. nginx
@@ -112,7 +115,7 @@ def tide_forecast(
     ),
     tz: Union[str, float, int] = Query(
         "+00:00",
-        description="Timezone offset from -12:00 to +14:00, e.g. +08:00, -05:30, 8, -8. Defaults to UTC.",
+        description="Timezone offset from -12:00 to +14:00, as ±HH:MM or numeric hours, e.g. +08:00, -05:30, 8, 5.5. Defaults to UTC.",
         json_schema_extra={"example": "+08:00"},
     ),
 ):
@@ -124,7 +127,7 @@ def tide_forecast(
     #### Usage
     * e.g. `/api/tide/forecast?lon=123.442&lat=25.086&date=2025-01-11&tz=%2B08:00`
     * Equivalent longitudes, such as 270 and -90, give the same forecast; `meta.lon` is the longitude as given.
-    * A `tz` outside -12:00 to +14:00 or with 60 or more minutes returns HTTP 400. In a URL, write its `+` as `%2B`.
+    * A `tz` outside -12:00 to +14:00, with 60 or more minutes, or without its colon (`0800`) returns HTTP 400. In a URL, write its `+` as `%2B`.
     * `meta.status` is empty, or says why sun/moon data is missing or incomplete. The tide events do not depend on it.
     """
     _validate_coordinates(lon, lat)
@@ -197,27 +200,26 @@ def _parse_timezone(
     tz_text = str(tz_value).strip()
     match = TZ_PATTERN.fullmatch(tz_text)
     if tz_text.upper() in ("", "Z"):
-        minutes_exact = 0.0
+        hours_exact = Decimal(0)
     elif match:
-        minutes_exact = int(match.group(2)) * 60.0 + int(match.group(3))
+        hours_exact = Decimal(match.group(2)) + Decimal(match.group(3)) / 60
         if match.group(1) == "-":
-            minutes_exact = -minutes_exact
+            hours_exact = -hours_exact
+    elif TZ_HOURS_PATTERN.fullmatch(tz_text):
+        hours_exact = Decimal(tz_text)
     else:
-        try:
-            minutes_exact = float(tz_text) * 60
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid tz format. Use ±HH:MM or numeric hours.",
-            ) from exc
-    # Before rounding, and false for nan.
-    if not TZ_MINUTES[0] <= minutes_exact <= TZ_MINUTES[1]:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid tz format. Use ±HH:MM or numeric hours.",
+        )
+    # As written: a float or a rounded value could fall inside the limits.
+    if not TZ_HOURS[0] <= hours_exact <= TZ_HOURS[1]:
         raise HTTPException(
             status_code=400,
             detail="Invalid tz. It must be between -12:00 and +14:00.",
         )
 
-    minutes_total = round(minutes_exact)
+    minutes_total = round(float(hours_exact) * 60)
     tzinfo = timezone(timedelta(minutes=minutes_total))
     sign = "+" if minutes_total >= 0 else "-"
     abs_minutes = abs(minutes_total)

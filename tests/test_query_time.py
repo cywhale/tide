@@ -96,6 +96,9 @@ def test_fixed_moments(text, expected):
     ("20261229T141000+0800", "2026-12-29T14:10:00+08:00"), ("2026-12-29T14:10+8", "2026-12-29T14:10:00+08:00"),
     ("2026-12-29 14:10+8:00", "2026-12-29T14:10:00+08:00"), ("2026-12-29T14:10 +08:00", "2026-12-29T14:10:00+08:00"),
     ("29 Dec 2026 14:10 UTC", "2026-12-29T14:10:00+00:00"), ("29-12-2026 14:10-03:30", "2026-12-29T14:10:00-03:30"),
+    # a "-" of the date is no offset
+    ("2026-12-29-14:10", "2026-12-29T14:10:00"), ("2026-12-29-14:10 -08:00", "2026-12-29T14:10:00-08:00"),
+    ("14:10-08:00 29-12-2026", "2026-12-29T14:10:00-08:00"), ("2 PM-05:00 12-29-2026", "2026-12-29T14:00:00-05:00"),
 ])
 def test_other_times_are_read_but_not_taken_for_fixed(text, expected):
     value, fixed = parse_query_time(text, NOW)
@@ -118,6 +121,15 @@ REJECTED = [
         " GMT+08:00", " GMT-05:00", " UTC -5", "Z+8", "Z+08:00", " Z+8", " BST+01:00", " +0800 (CST)", " +08:00 UTC")),
     "CST 2026-12-29 14:10", "2026-12-29 2:10 PM EST", "2:10 PM CST 2026-12-29", "12:00 CST",
     "Tue Dec 29 2026 14:10:00 GMT+0800", "Tue Dec 29 2026 14:10:00 GMT+0800 (Taipei Standard Time)",
+    # more than one offset (F12), also if they are equal or the first one is illegal
+    *("2026-12-29" + sep + clock + first + gap + second for sep in "T " for clock in ("14", "14:10:00", "14:10:00.5")
+      for first, second in (("+09:00", "+08:00"), ("+08:00", "-05:00"), ("-05:00", "+08:00"), ("-05:00", "-05:00"),
+                            ("+08:00", "+08:00"), ("+08:60", "+08:00"), ("+0900", "+0800"), ("-0599", "+08"), ("+08", "+08"))
+      for gap in ("", " ")),
+    "2026-12-29T14:10:00 09:00+08:00", "2026-12-29T14:10:00+09:00 08:00", "14:10+09:00+08:00 2026-12-29",
+    "29 Dec 2026 14:10-05:00+08:00", "20261229T141000+0900+0800", "2 PM+09:00+08:00 2026-12-29",
+    "2026-12-29-09:00 14:10+08:00", "2026-12-29-0900 14:10+08:00", "29-12-2026-09 14:10+08:00", "20261229-09 14:10+08:00",
+    "2026-12-29-09:00 2 PM+08:00", "-09:00 29 Dec 2026 14:10+08:00", "2026-12-29T14:10:00Z+08:00", "2026-12-29T14:10:00+08:00Z",
     # outside 1677-2262 (F8), also when only the UTC time or only the local time is
     "2500-01-01", "12:00 2500-01-01", "12:00 0001-01-01", "12:00 9999-12-31", "12:00 10000-01-01", "12:00 " + "9" * 400,
     "2262-04-11T23:47:17", "2262-04-11T23:47:16-08:00", "23:00-08:00 2262-04-11", "02:00+08:00 2262-04-12",
@@ -203,7 +215,7 @@ def test_the_limit_applies_before_any_series_is_built():
         assert query_span(*pair, timedelta(days=30)) == (start, start + timedelta(days=30))
 
 
-@pytest.mark.parametrize("bad", ["12:00 2500-01-01", "12:00 0001-01-01", "2026-12-29 14+08:60", "2026-12-29 CST", ""])
+@pytest.mark.parametrize("bad", ["12:00 2500-01-01", "12:00 0001-01-01", "2026-12-29T14:10:00+09:00+08:00", "2026-12-29T14:10:00.5+08:60+08:00", "2026-12-29 14+08:60", "2026-12-29 CST", ""])
 def test_errors_name_the_parameter(client, bad):
     good = "2026-12-29"
     for params, name in (({"start": bad}, "start"), ({"start": good, "end": bad}, "end"), ({"end": bad}, "end"),
@@ -213,11 +225,26 @@ def test_errors_name_the_parameter(client, bad):
         assert headers(reply) == (None, None)
 
 
-def test_a_later_time_that_the_first_offset_cannot_express(client):
-    early, late = "2262-04-11T22:00+08:00", "2262-04-11T23:00Z"
+@pytest.mark.parametrize("late", ["2262-04-11T23:00Z", "2262-04-11T23:00", "2262-04-11T18:00-05:00"])
+def test_a_later_time_that_the_first_offset_cannot_express(client, late):
+    early = "2262-04-11T22:00+08:00"
     for start, end, name in ((early, late, "end"), (late, early, "start")):
         reply = client.get("/api/tide", params={"lon0": 120.1, "lat0": 10.1, "start": start, "end": end})
         assert (reply.status_code, reply.json()) == (400, {"detail": f"Invalid {name} datetime format"})
+
+
+def test_naive_and_aware_times_near_the_bounds(client):
+    for start, end, first, count in (
+            ("2262-04-11T22:00", "2262-04-11T23:00Z", "2262-04-11T22:00:00", 2),
+            ("2262-04-11T23:00Z", "2262-04-11T22:00", "2262-04-11T22:00:00", 2),
+            ("2262-04-11T17:00-05:00", "2262-04-11T23:00", "2262-04-11T17:00:00-05:00", 2),
+            ("2262-04-11T22:00+08:00", "2262-04-11T15:00", "2262-04-11T22:00:00+08:00", 2),
+            ("1677-09-21T09:00+08:00", "1677-09-21T02:00", "1677-09-21T09:00:00+08:00", 2),
+            ("1677-09-21T01:00", "1677-09-21T10:00+08:00", "1677-09-21T01:00:00", 2),
+            ("2262-04-11T23:00", "1677-09-21T09:00+08:00", "1677-09-21T09:00:00+08:00", 721)):
+        reply = client.get("/api/tide", params={"lon0": 120.1, "lat0": 10.1, "start": start, "end": end})
+        assert reply.status_code == 200, (start, end)
+        assert (reply.json()["time"][0], len(reply.json()["time"])) == (first, count)
 
 
 # ---------- the API on a synthetic store ----------
