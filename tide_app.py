@@ -99,6 +99,27 @@ def resolve_tolerance(tol):
     return min(tol, 7.5*config.gridSz), False
 
 
+# One box can be written as lon0=-0.1 or lon0=359.9. Coordinates are doubles of
+# at most 360 (arcs: 540), so the two widths can differ by up to 1.5e-13 degree
+# of rounding and fall on either side of a limit. 1e-12 degree (0.1 micrometre)
+# is above that and far below any difference a user can mean.
+BBOX_EPS = 1e-12
+
+
+def below_one_cell(width, height):
+    """Whether a bbox is a point: less than one cell in both directions."""
+    limit = config.gridSz - BBOX_EPS
+    return width < limit and height < limit
+
+
+def over_area_limit(width, height):
+    """Whether a bbox is cut: more than 45 degrees in both directions, or more
+    than 2025 square degrees. Exactly at a limit is not over it. An error of
+    BBOX_EPS in both sides changes the area by BBOX_EPS * (width + height)."""
+    return ((width > config.LON_RANGE_LIMIT + BBOX_EPS and height > config.LAT_RANGE_LIMIT + BBOX_EPS)
+            or width * height > config.AREA_LIMIT + BBOX_EPS * (width + height))
+
+
 def tide_to_output(tide, lon, lat, dtime, variables, mode="time", absmax=-1):
     # Check if tide is all NaN values
     if all(np.all(np.isnan(np.array(tide[var])) if isinstance(tide[var], list) else np.isnan(tide[var])) for var in variables):
@@ -289,7 +310,7 @@ async def get_tide(
         is_point = lon1 is None or lat1 is None
         if not is_point:
             west, east = bbox_arc(lon0, lon1)
-            is_point = abs(lat1 - lat0) < config.gridSz and east - west < config.gridSz
+            is_point = below_one_cell(east - west, abs(lat1 - lat0))
 
         if is_point:
             # Only one point, no date range limitation
@@ -326,11 +347,7 @@ async def get_tide(
 
             # The width is that of the arc, which may cross 0 or 180: east can
             # exceed 360, and -180..180 and 0..360 are the full circle.
-            lon_range = lon1 - lon0
-            lat_range = lat1 - lat0
-            area_range = lon_range * lat_range
-
-            if (lon_range > config.LON_RANGE_LIMIT and lat_range > config.LAT_RANGE_LIMIT) or (area_range > config.AREA_LIMIT):
+            if over_area_limit(lon1 - lon0, lat1 - lat0):
                 lon1 = min(lon1, lon0 + config.LON_RANGE_LIMIT)
                 lat1 = min(lat1, lat0 + config.LAT_RANGE_LIMIT)
 

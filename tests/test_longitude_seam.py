@@ -8,6 +8,7 @@ brute-force references here that share no code with the adapter.
 """
 import json
 import math
+from decimal import Decimal as D
 from pathlib import Path
 
 import numpy as np
@@ -630,6 +631,74 @@ def test_bbox_area_limit_cuts_eastward_from_the_west_end(planned):
         assert planned(*given) == (400, "stop", used)
 
 
+def _spellings(west, width):
+    """Every accepted lon0, lon1 for the arc, from exact decimals: signed,
+    0-360, and reversed across 0 or 180, each rounded once to a double."""
+    ends = [(a, b) for a in (west, west - 360, west + 360) for b in (a + width, a + width - 360, a + width + 360)]
+    return [(float(a), float(b)) for a, b in ends
+            if (min(a, b) >= -180 and max(a, b) <= 180 or min(a, b) >= 0 and max(a, b) <= 360)
+            and (a <= b if b == a + width else 180 < a - b < 360)]
+
+
+@pytest.mark.parametrize("width, height, delta, cut", [
+    # 2025 square degrees, exactly, just below, and just above
+    *[(w, h, d, d > 0) for w, h in (("32.4", "62.5"), ("45", "45"), ("22.5", "90"), ("50", "40.5"), ("90", "22.5"))
+      for d in (0, -1, 1)],
+    # 45 degrees: over in one direction only is not a cut below 2025
+    ("45", "44.9", 1, False), ("44.9", "45", 1, False)])
+def test_bbox_limits_do_not_depend_on_the_spelling(width, height, delta, cut, client):
+    import tide_app
+    width, height, delta = D(width), D(height), D(delta) / 10**9
+    seen = set()
+    for tenths in range(-1800, 3600, 7):
+        spelled = _spellings(D(tenths) / 10, width + delta)
+        for ends in spelled:
+            west, east = SA.bbox_arc(*ends)
+            for south in (D(-90), D("-50"), D("-33.3"), D("-0.1")):
+                seen.add(tide_app.over_area_limit(east - west, float(south + height + delta) - float(south)))
+    assert seen == {cut}
+
+
+CELL = D(1) / 30
+
+
+@pytest.mark.parametrize("width, height, point", [
+    (0, 0, True), (CELL, 0, False), (0, CELL, False), (CELL, CELL, False),
+    (CELL - D("1e-9"), CELL - D("1e-9"), True), (CELL - D("1e-11"), 0, True),
+    (CELL + D("1e-9"), 0, False), (0, CELL + D("1e-9"), False), (CELL - D("1e-9"), CELL, False)])
+def test_one_cell_does_not_depend_on_the_spelling(client, width, height, point):
+    import tide_app
+    seen = set()
+    for tenths in range(-1800, 3600, 3):
+        for west in (D(tenths) / 10, D(tenths) / 10 - D(width) / 2):
+            for ends in _spellings(west, D(width)):
+                a, b = SA.bbox_arc(*ends)
+                for south in (D(-90), D(-30), D("0.1"), D("89.9")):
+                    seen.add(tide_app.below_one_cell(b - a, abs(float(south + D(height)) - float(south))))
+    assert seen == {point}
+
+
+# Boxes of exactly 32.4 x 62.5 = 2025 square degrees, in two spellings.
+AT_AREA_LIMIT = [((-0.1, 32.3), (359.9, 32.3)), ((327.7, 0.1), (-32.3, 0.1)), ((170.1, -157.5), (170.1, 202.5))]
+ONE_CELL = [((-0.016666666666666666, 0.016666666666666666), (359.98333333333335, 0.016666666666666666)),
+            ((179.98333333333332, -179.98333333333332), (179.98333333333332, 180.01666666666668))]
+
+
+def test_a_bbox_at_the_area_limit_is_not_cut(planned):
+    for spellings in AT_AREA_LIMIT:
+        for lon0, lon1 in spellings:
+            west, east = SA.bbox_arc(lon0, lon1)
+            for lat0, lat1 in ((-50, 12.5), (12.5, -50)):
+                assert planned(lon0, lon1, lat0, lat1)[2] == (west, east, -50, 12.5)
+            assert planned(lon0, lon1, -50, 12.500001)[2] == (west, east, -50, -5)       # over it
+            assert planned(lon0, lon1, -50, 12.499999)[2] == (west, east, -50, 12.499999)
+    for lon0, lon1 in ((-0.1, 44.9), (359.9, 44.9), (170.1, -144.9)):                    # 45 degrees
+        west, east = SA.bbox_arc(lon0, lon1)
+        assert planned(lon0, lon1, -32.7, 12.3)[2] == (west, east, -32.7, 12.3)
+        cut = planned(lon0, lon1 + 1e-6, -32.7, 12.300001)[2]
+        assert cut == (west, west + 45, -32.7, -32.7 + 45)
+
+
 @pytest.mark.parametrize("lon0, lon1, cells", [
     (-180, 180, 10800), (0, 360, 10800), (0, 359.99, 10800), (170, -170, 601), (350, 10, 601), (100, 110, 301)])
 def test_the_cap_is_applied_before_any_read(client, no_selection, monkeypatch, lon0, lon1, cells):
@@ -694,3 +763,55 @@ def test_real_store_bbox_across_the_seam_and_180(name, lat0, lat1):
                 assert np.allclose(hc, value, rtol=0, atol=1e-9, equal_nan=True)
                 nulls, values = nulls + np.isnan(hc).sum(), values + np.isfinite(hc).sum()
     assert nulls > 0 and values > 0
+
+
+@pytest.mark.parametrize("name", ["tpxo10", "tpxo9"])
+def test_real_store_bbox_at_a_limit_in_every_spelling(client, monkeypatch, name):
+    path = ROOT / "data" / f"{name}.zarr"
+    if not path.exists():
+        pytest.skip(f"{name}.zarr not present")
+    import src.config as config
+    monkeypatch.setattr(config, "adapter", SA.open_store(str(path)))
+    lat_axis, lon_axis = config.adapter.lat, config.adapter.lon
+    raw, m2 = zarr.open(str(path), "r"), config.adapter.constituents.index("m2")
+
+    def get(ends, lat0, lat1, sample):
+        r = client.get("/api/tide", params={
+            "lon0": ends[0], "lon1": ends[1], "lat0": lat0, "lat1": lat1, "sample": sample, "constituent": "m2",
+            "start": "2023-07-25", "end": "2023-07-25T03"})
+        assert r.status_code == 200
+        return r
+
+    def check(spellings, lat0, lat1, sample, north):
+        """Same reply for each spelling, on the nodes of west..east, lat0..north."""
+        replies = [get(ends, *lats, sample) for ends in spellings for lats in ((lat0, lat1), (lat1, lat0))]
+        assert len({r.content for r in replies}) == 1
+        body = replies[0].json()
+        west, east = SA.bbox_arc(*spellings[0])
+        turn = 360 if west > 180 else 0
+        columns = np.array(arc_nodes(LON, west - turn, east - turn)[::sample])
+        rows = np.flatnonzero((lat_axis >= lat0 - TOL) & (lat_axis <= north + TOL))[::sample]
+        lons = [lon_axis[i] - 360 if lon_axis[i] > 180 else lon_axis[i] for i in columns]
+        if name == "tpxo10":
+            valid = raw["z_flag"].oindex[rows, columns] != SA.FLAG_INVALID
+        else:
+            valid = np.isfinite(raw["z_amp"].oindex[rows, columns, m2])
+        got = list(zip(body["longitude"], body["latitude"]))
+        assert got == [(x, y) for y, row in zip(lat_axis[rows], valid) for x, ok in zip(lons, row) if ok]
+        assert len(body["time"]) == 1
+        for k in range(0, len(got), max(1, len(got) // 5)):
+            point = client.get("/api/tide", params={"lon0": got[k][0], "lat0": got[k][1], "constituent": "m2",
+                                                    "start": "2023-07-25", "end": "2023-07-25T03"}).json()
+            assert body["z"][k] == pytest.approx(point["z"][0], abs=1e-6)
+        return len(got)
+
+    whole = check(AT_AREA_LIMIT[0], -50, 12.5, 30, 12.5)
+    cut = check(AT_AREA_LIMIT[0], -50, 12.500001, 30, -5)
+    assert (whole, cut < whole) == (1095, True)
+    for spellings in AT_AREA_LIMIT[1:]:
+        check(spellings, -50, 12.5, 30, 12.5)
+    for spellings in ONE_CELL:
+        assert check(spellings, -30, -30, 1, -30) == 2
+        for lon0, lon1 in spellings:                    # just under one cell: a time series at lon0
+            body = get((lon0, lon1 - 1e-9), -30, -30, 1).json()
+            assert (len(body["time"]), len(body["longitude"])) == (4, 1)
