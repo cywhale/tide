@@ -251,7 +251,7 @@ async def get_tide(
     lat1: Optional[float] = Query(
         None, description="Latitude of the second bbox endpoint, in [-90, 90]."),
     start: Optional[str] = Query(
-        None, description="Start datetime (UTC). If omitted, current datetime is used.",
+        None, description="Start datetime (UTC). If omitted, the current time is used.",
         json_schema_extra=_query_example("2023-07-25T00:00:00")),
     end: Optional[str] = Query(
         None, description="End datetime (UTC). Point time series are limited to 30 days.",
@@ -280,6 +280,12 @@ async def get_tide(
     * One-point tide height (<= 30 days, hourly): `/api/tide?lon0=-157.86453&lat0=21.303333&start=2023-07-25&end=2023-07-26`
     * Small bbox map: `/api/tide?lon0=-158.2&lon1=-157.6&lat0=21.0&lat1=21.6&start=2023-07-25T00:00:00&sample=5`
     * Units: z tide height is cm; u and v tidal-current components are cm/s.
+
+    #### Times
+    * A time without an offset is UTC. `Z` and offsets are converted: `2026-12-29T14:10%2B08:00` is 06:10 UTC. In a URL, write the `+` of an offset as `%2B`. Output times have the offset of the earlier of `start` and `end`.
+    * A series has a value every hour from the earlier time, minutes and seconds included (06:10, 07:10, ...), up to the later one or 30 days (721 values). A bbox has only the earlier time.
+    * `now`, `today`, and an omitted `start` are the current time; a time of day alone is on the current UTC date.
+    * An illegal offset, a zone name other than `UTC`, `GMT`, and `Z` (`CST`, `GMT+8`), or a year outside 1678-2261 returns HTTP 400. In JavaScript, use `Date.toISOString()`.
 
     #### Longitudes and bounding boxes
     * Longitudes may be in [-180, 180] or [0, 360]. Output longitudes are the model grid in (-180, 180].

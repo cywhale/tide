@@ -112,7 +112,7 @@ def tide_forecast(
     ),
     tz: Union[str, float, int] = Query(
         "+00:00",
-        description="Timezone offset, e.g. +08:00, -05:30, 8, -8. Defaults to UTC.",
+        description="Timezone offset from -12:00 to +14:00, e.g. +08:00, -05:30, 8, -8. Defaults to UTC.",
         json_schema_extra={"example": "+08:00"},
     ),
 ):
@@ -124,6 +124,8 @@ def tide_forecast(
     #### Usage
     * e.g. `/api/tide/forecast?lon=123.442&lat=25.086&date=2025-01-11&tz=%2B08:00`
     * Equivalent longitudes, such as 270 and -90, give the same forecast; `meta.lon` is the longitude as given.
+    * A `tz` outside -12:00 to +14:00 or with 60 or more minutes returns HTTP 400. In a URL, write its `+` as `%2B`.
+    * `meta.status` is empty, or says why sun/moon data is missing or incomplete. The tide events do not depend on it.
     """
     _validate_coordinates(lon, lat)
     tzinfo, tz_label, tz_request = _parse_timezone(tz)

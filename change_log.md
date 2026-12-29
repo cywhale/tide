@@ -1,3 +1,16 @@
+#### ver 0.3.6 / API v1.1.0 (not yet deployed) Compute tides at the requested UTC time
+
+    -- `/api/tide` predicts for the time asked. Before, minutes, seconds, and offsets were only copied to the output: 06:10 and 14:00+08:00 had the values of 06:00 and 14:00 UTC. Queries at whole UTC hours return the same values as v0.3.5.
+    -- An omitted `start` is the current UTC time; before, it was the server's local time labeled as UTC. A time of day alone is on the current UTC date. `start` and `end` use the same current time.
+    -- `start` and `end` with different offsets are compared as UTC, put in order, and then limited to 30 days (721 values); output times have the offset of the earlier one. Before, some of these returned HTTP 500, or more than 30 days if `end` was before `start`.
+    -- `/api/tide/forecast`: events in zones that are not whole hours (+05:30, +05:45, -03:30) were off by the minutes of the zone. Other zones are unchanged.
+    -- Now HTTP 400: offsets with 60 or more minutes or 24 or more hours (+08:60 was read as +09:00); zone names other than UTC, GMT, and Z, also with an offset (`CST`, `EST`, `UTC+8`, `GMT+0800`); times outside 1677-2262 in every notation (some returned HTTP 500); a forecast `tz` outside -12:00 to +14:00 (before, moved to -12:00 or +14:00), including +0800 without a colon, which was read as 800 hours; forecast dates 0001-01-01 and 9999-12-31. In JavaScript, use `Date.toISOString()`, not `Date.toString()`.
+    -- A `+` that arrives as a space (`2026-12-29T14:10:00 08:00`) is accepted as an offset in this one form. Send `%2B`.
+    -- Replies that depend on the current time have `Cache-Control: no-store` and `X-Accel-Expires: 0`, so that a proxy does not serve an old "now". The same holds for a forecast without a date or with missing sun/moon data. Queries for fixed times stay cacheable.
+    -- A malformed or partial USNO reply no longer fails the forecast: tide events and the valid sun/moon data are returned, `meta.status` has a fixed text, and nothing incomplete is kept in memory.
+    -- Known limits, unchanged: the time conversion is a day off in some months before 1901-02 and after 2100-02, and a forecast can miss an event within about half an hour of local midnight.
+    -- Operators: `conf/replace_runtime_files.sh` now also replaces `src/model_utils.py` (six files). After a deployment or a recovery, remove Tide's entries from the nginx cache with `conf/tide_cache_purge.py`; they do not expire by themselves.
+
 #### ver 0.3.5 / API v1.1.0 (production deployed 2026-12-29) Fix longitude selection around 0 degrees and above 180
 
     -- Every point query now selects the nearest model grid cell around the circle, in one place (`src/store_adapter.py`). Before, `/api/tide/const` rejected a whole request containing lon=0, `/api/tide` and `/api/tide/forecast` used the cell at 0.033 for lon=0 to 0.0167, and `/api/tide` and `/api/tide/const` silently returned the values at 180 for longitudes above 180. The forecast rejected those.

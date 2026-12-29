@@ -132,8 +132,23 @@ daemon starts one) and write no release file. `pm2_restart_check.sh
 --daemon-only` and `ps` are safe for a read-only look. `recover` was rehearsed
 on VM24 with the real PM2 5.4.2 and dummy apps; it has never run in production.
 
+v0.3.6 (exact query times) is not deployed yet. Its section in the runbook
+replaces the v0.3.5 one when it is: six runtime files instead of five, base
+and recovery target v0.3.5 (`4ec98e0`), and a purge of Tide's nginx cache.
+
+The public frontend caches replies, up to 10 days for a fixed URL. A release
+that changes what a URL returns must therefore end with a purge of Tide's
+entries (`conf/tide_cache_purge.py`, run by the owner), and so must its
+recovery. Entries that nginx could no longer replace, because the new reply
+says `no-store`, never go away by themselves. A handler whose reply depends on
+the current time or on incomplete data must send `NO_STORE`
+(`src/tide_forecast.py`); decide that from the parsed query
+(`parse_query_time()` in `src/model_utils.py`), not from the URL.
+
 Tests: `tests/test_tide_stop_first.py` (the whole sequence and its failures,
-with dummy apps), `tests/test_v035_runbook.py` (the runbook's commands),
+with dummy apps), `tests/test_v035_runbook.py` and
+`tests/test_v036_runbook.py` (the runbook's commands),
+`tests/test_tide_cache_purge.py` (the purge, on made-up cache files),
 `tests/test_stop_first_scripts.py`, and `tests/test_ops_scripts.py`.
 
 Never `pip install` into the shared VM24 py311 by hand. It also serves MHW,
