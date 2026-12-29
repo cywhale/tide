@@ -22,15 +22,20 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REPLACE = REPO_ROOT / "conf" / "replace_runtime_files.sh"
 SMOKE = REPO_ROOT / "conf" / "https_smoke.sh"
-MANIFEST = ("conf/start_app.sh", "tide_app.py", "src/dask_client_manager.py")
+MANIFEST = ("conf/start_app.sh", "src/dask_client_manager.py", "src/store_adapter.py", "src/tide_forecast.py",
+            "tide_app.py")
 OLD = {"conf/start_app.sh": "#!/bin/bash\necho old launcher\n",
        "tide_app.py": "OLD_APP = True\n",
-       "src/dask_client_manager.py": "OLD_CLIENT = True\n"}
+       "src/dask_client_manager.py": "OLD_CLIENT = True\n",
+       "src/store_adapter.py": "OLD_ADAPTER = True\n",
+       "src/tide_forecast.py": "OLD_FORECAST = True\n"}
 NEW = {"conf/start_app.sh": "#!/bin/bash\necho new launcher\n",
        "tide_app.py": "NEW_APP = True\n",
-       "src/dask_client_manager.py": "NEW_CLIENT = True\n"}
+       "src/dask_client_manager.py": "NEW_CLIENT = True\n",
+       "src/store_adapter.py": "NEW_ADAPTER = True\n",
+       "src/tide_forecast.py": "NEW_FORECAST = True\n"}
 OTHER = {"__init__.py": "",
-         "src/store_adapter.py": "ADAPTER = 1\n",
+         "src/query_planner.py": "PLANNER = 1\n",
          "conf/ecosystem.config.js": "module.exports = {};\n"}
 
 
@@ -104,6 +109,30 @@ def test_deploy_replaces_manifest_by_rename_and_keeps_the_rest(sb):
     assert not (sb["work"] / "staging").exists()
 
 
+# `mv` wrapper: log each file as it is renamed into the release.
+STUB_MV_LOG = r'''#!/bin/bash
+for a in "$@"; do last=$a; done
+echo "${last#*/release/}" >> "$MV_LOG"
+exec /bin/mv "$@"
+'''
+
+
+def test_a_file_is_never_newer_than_what_it_imports(sb, tmp_path):
+    # --reload can start a worker between any two renames.
+    stub_dir = _stub(tmp_path / "mvstub", "mv", STUB_MV_LOG)
+    order = {}
+    for mode in ("deploy", "restore"):
+        log = tmp_path / f"{mode}.log"
+        assert _replace(sb, mode, path_prefix=stub_dir, env_extra={"MV_LOG": str(log)}).returncode == 0
+        order[mode] = log.read_text().split()
+    assert order["deploy"] == list(MANIFEST) and order["restore"] == list(MANIFEST)[::-1]
+    deployed = {f.removesuffix(".py").replace("/", "."): n for n, f in enumerate(MANIFEST)}
+    for f in MANIFEST:                          # the real imports agree with that order
+        if f.endswith(".py"):
+            for module in re.findall(r"^(?:from|import) (src\.\w+)", (REPO_ROOT / f).read_text(), flags=re.M):
+                assert deployed.get(module, -1) < MANIFEST.index(f), (f, module)
+
+
 def test_deploy_refuses_existing_work_dir(sb):
     (sb["work"] / "backup").mkdir(parents=True)
     marker = sb["work"] / "backup" / "earlier.txt"
@@ -127,15 +156,16 @@ def test_deploy_hash_mismatch_replaces_nothing(sb):
     assert _contents(sb["rel"]) == before
 
 
-# `chmod` wrapper: when the last manifest file is staged, alter the first
-# staged copy (already verified) in the same staging directory.
+# `chmod` wrapper: when a later manifest file is staged, alter the launcher or
+# the app (the first one staged by deploy or restore, already verified) in the
+# same staging directory.
 STUB_CHMOD_TAMPER = r'''#!/bin/bash
 /bin/chmod "$@" || exit $?
 for a in "$@"; do last=$a; done
 case "$last" in
-  *_src_dask_client_manager.py)
-    for s in "$(dirname "$last")"/*_conf_start_app.sh; do
-      printf 'TAMPERED\n' >> "$s"; done ;;
+  *_src_store_adapter.py)
+    for s in "$(dirname "$last")"/*_conf_start_app.sh "$(dirname "$last")"/*_tide_app.py; do
+      [ -e "$s" ] && printf 'TAMPERED\n' >> "$s"; done; true ;;
 esac
 '''
 
@@ -220,7 +250,7 @@ def test_restore_puts_back_backups(sb):
     assert stat.S_IMODE((sb["rel"] / "conf/start_app.sh").stat().st_mode) == 0o755
 
 
-# Second `mv` (the tide_app.py swap) fails outright, or
+# Second `mv` (the src/dask_client_manager.py swap) fails outright, or
 # "succeeds" but leaves wrong content, after conf/start_app.sh was replaced.
 STUB_MV = r'''#!/bin/bash
 n=$(( $(cat "$MV_COUNT" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$MV_COUNT"
@@ -241,9 +271,10 @@ def test_partial_replacement_failure_is_recoverable_by_restore(sb, tmp_path, mv_
                  env_extra={"MV_COUNT": str(tmp_path / "mv.count"), "MV_MODE": mv_mode})
     assert r.returncode != 0
     assert "restore --rel" in r.stderr          # the error names the recovery
-    # Mixed state: the launcher was replaced, but tide_app.py was not (or is bad).
+    # Mixed state: the launcher was replaced, but the next file was not (or is bad).
     assert (sb["rel"] / "conf/start_app.sh").read_text() == NEW["conf/start_app.sh"]
-    assert (sb["rel"] / "tide_app.py").read_text() != NEW["tide_app.py"]
+    assert (sb["rel"] / "src/dask_client_manager.py").read_text() != NEW["src/dask_client_manager.py"]
+    assert (sb["rel"] / "tide_app.py").read_text() == OLD["tide_app.py"]
 
     r = _replace(sb, "restore")                 # normal mv again
     assert r.returncode == 0, r.stderr
@@ -274,7 +305,7 @@ def test_restore_rejects_bad_backup_record(sb, tmp_path, case, expect):
         "truncated": lines[:1],
         "duplicate": [lines[0], lines[0]],
         "traversal": [lines[0], f"{h0}  ../../outside.txt"],
-        "extra": [*lines, f"{h0}  src/store_adapter.py"],
+        "extra": [*lines, f"{h0}  src/query_planner.py"],
         "malformed": [lines[0], lines[1][:20] + lines[1][64:]],
         "empty": [],
     }[case]

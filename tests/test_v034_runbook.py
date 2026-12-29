@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TEXT = (ROOT / "dev_tpxo10" / "DEPLOYMENT_VM24.md").read_text()
 SECTION = TEXT[TEXT.index("## v0.3.4 rollout"):TEXT.index("## Tide Dask-client removal rollout")]
 SETUP, HELPERS, CANARY, _, DEPLOY, RECOVERY = re.findall(r"^```bash\n(.*?)^```", SECTION, flags=re.S | re.M)
-MANIFEST = ("conf/start_app.sh", "tide_app.py", "src/dask_client_manager.py")
+MANIFEST = ("conf/start_app.sh", "tide_app.py", "src/dask_client_manager.py",
+            "src/store_adapter.py", "src/tide_forecast.py")     # the last two since v0.3.5
 VERSIONS = ("v0.3.3", "contained", "fixed")
 
 

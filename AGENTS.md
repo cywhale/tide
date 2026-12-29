@@ -71,6 +71,11 @@ through hardcoded `xr.open_zarr(...)`. Bbox/map queries must go through
 `plan_bbox()` so `MAX_BBOX_CELLS=500_000` (env
 `TIDE_MAX_BBOX_CELLS`) is enforced before materialization. TPXO10 invalid
 cells (`flag==2`) must propagate as missing/null, never as fabricated zero.
+Pass longitudes to the adapter as the user gave them, in [-180, 180] or
+[0, 360]: `sel_point`, `sel_points`, and `bbox_indices` treat the store
+longitudes as a circle. No node is at 0 or 360 in the TPXO stores (the nearest
+is 359.999996), so never clip, wrap, or nudge a longitude in a handler, and
+reject bad input with `valid_lonlat()`.
 TPXO10 store reads use the direct adapter path (`chunks=None`). The Tide API
 does not create a Dask client or submit Dask tasks. Dask remains available in
 the separate `dask-tools` dependency group for benchmarks and local
@@ -110,6 +115,10 @@ than hand-typed commands. The renames together are not one transaction: if
 Exception: the v0.3.4 rollout never restores v0.3.3, which still fetches
 remote URLs. Its own recovery section in `dev_tpxo10/DEPLOYMENT_VM24.md`
 takes precedence over that rule and over the script's `restore` hints.
+The script replaces files in import order and restores in reverse, because
+`--reload` can start a worker between two renames: a new runtime module must
+keep working with the previous version of the files that import it, and must be
+added to `MANIFEST` (the script cannot add a file the release does not have).
 That script and `conf/https_smoke.sh` are fail-fast and covered by
 `tests/test_ops_scripts.py`. Run both from the merged checkout
 (they are not deployed). A deployment is not complete until

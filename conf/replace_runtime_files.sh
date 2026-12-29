@@ -20,14 +20,20 @@
 # transaction: a failure after the first rename leaves the files renamed so
 # far in place, and the error names the restore command to run before
 # anything else. Any failure exits non-zero.
+#
+# The --reload Gunicorn may start a worker between two renames, so the order
+# matters: a file is deployed after the modules it imports, and restore runs in
+# the reverse order. New modules must therefore keep working with the previous
+# callers. Restart the app afterwards to end on one version in every worker.
 set -euo pipefail
 # bash >= 4.4: keep errexit inside $(...); critical steps also check explicitly.
 shopt -s inherit_errexit 2>/dev/null || true
 
-MANIFEST=(conf/start_app.sh tide_app.py src/dask_client_manager.py)
+# Imported modules first, tide_app.py last (see above).
+MANIFEST=(conf/start_app.sh src/dask_client_manager.py src/store_adapter.py src/tide_forecast.py tide_app.py)
 
 die() { echo "ERROR: $*" >&2; exit 1; }
-usage() { sed -n '2,22p' "$0" >&2; exit 2; }
+usage() { sed -n '2,27p' "$0" >&2; exit 2; }
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
@@ -185,7 +191,7 @@ cmd_restore() {
   same_fs "$sdir" "$REL/src" "$REL/conf"
 
   staged_list=()
-  for i in "${!MANIFEST[@]}"; do
+  for ((i = ${#MANIFEST[@]} - 1; i >= 0; i--)); do    # reverse order
     f=${MANIFEST[$i]}
     h=${BACKUP_HASH[$i]}
     s=$(stage "$WORK/backup/$f" "$h" "$REL/$f" "$sdir")

@@ -412,6 +412,153 @@ matched the commit. No service was stopped, started, or restarted, and no
   See "MHW facts for the maintenance" and "MHW restart and post-restart
   smoke".
 
+## v0.3.5 rollout: longitude selection (prepared, not deployed)
+
+v0.3.5 changes how longitudes select grid cells (see `change_log.md`); the
+API version stays v1.1.0. Three runtime files change: `src/store_adapter.py`,
+`src/tide_forecast.py`, and `tide_app.py`. No store, dependency, or
+configuration changes. Every step needs the owner's authorization for this
+rollout.
+
+**Mixed versions.** Gunicorn runs with `--reload`, so a worker may start
+between two renames. `conf/replace_runtime_files.sh` therefore deploys in
+import order: the adapter, then the forecast, then `tide_app.py`; `restore`
+runs in reverse. Rehearsed locally on the real TPXO10 store with the runtime's
+Gunicorn options, continuous requests, and new workers forced after every
+single file: each intermediate state served every request with unchanged
+results away from the fixed cases. The opposite order does not work: a new
+`tide_app.py` with the v0.3.4 adapter fails to import, and the Gunicorn master
+exits. Never copy these files by hand.
+
+In that rehearsal (gunicorn 23.0.0, uvicorn 0.38.0) `--reload` only logged
+"Worker reloading": the running workers kept the old code. Whether VM24's
+versions do the same was not checked. Either way the deployment is not live,
+and not on one version, until the restart in the chain below.
+
+**Recovery target.** Recovery is `restore` of this rollout's `WORK`, whose
+backups are v0.3.4, with the `jsonsrc` fix. `runtime_is "$OLD_SHA"` proves
+that before anything is replaced. Never use the `WORK` of the v0.3.4 rollout
+(its backups are v0.3.3, which fetches remote URLs), and do not deploy from a
+v0.3.4 checkout: its script knows only three of the five manifest files.
+
+### v0.3.5 setup and checks
+
+Check out the merge commit detached at `$SRC` on VM24, from a git bundle as
+in earlier rollouts. Run everything in one bash shell.
+
+```bash
+SHA=${SHA:?set SHA to the full merge commit of the v0.3.5 PR}
+OLD_SHA=680ec33942928dc383dba2a05c2b5866dd323e66    # v0.3.4
+HOST=eco.odb.ntu.edu.tw
+REL=/home/odbadmin/python/tide_tpxo10_atlas_v2
+SRC=/home/odbadmin/tmp/tide-v035-$SHA
+
+# runtime_is COMMIT: every manifest file in the release is the one of COMMIT.
+runtime_is() (
+  set -o pipefail
+  for f in conf/start_app.sh src/dask_client_manager.py src/store_adapter.py \
+           src/tide_forecast.py tide_app.py; do
+    git -C "$SRC" show "$1:$f" | cmp - "$REL/$f" \
+      || { echo "FAIL runtime_is $1: $f" >&2; exit 1; }
+  done
+  echo "OK runtime_is $1"
+)
+
+# seam_checks PORT: v0.3.5 answers on PORT, over verified HTTPS, and jsonsrc
+# still takes inline JSON only. Sends no URL in jsonsrc.
+seam_checks() (
+  port=$1
+  fail() { echo "FAIL seam_checks $port: $*" >&2; exit 1; }
+  expect() {   # expect STATUS TEXT PATH [curl query arguments]
+    local status=$1 text=$2 path=$3 reply
+    shift 3
+    reply=$(curl -sS --max-time 60 --resolve "$HOST:$port:127.0.0.1" -G "$@" \
+              -w '\nHTTP %{http_code}' "https://$HOST:$port$path") || fail "curl: $path $*"
+    [ "${reply##*$'\n'}" = "HTTP $status" ] || fail "$path $*: ${reply##*$'\n'}, expected $status"
+    case "$reply" in *"$text"*) ;; *) fail "$path $*: no $text" ;; esac
+  }
+  const=(/api/tide/const -d constituent=m2 -d mode=object)
+  last=359.999995931178
+  grid="\"longitude\":[0.0,360.0,-0.01,359.99],\"latitude\":[-30.0,-30.0,-30.0,-30.0],\"grid_lon\":[$last,$last,$last,$last]"
+  expect 200 "$grid" "${const[@]}" -d lon=0,360,-0.01,359.99 -d lat=-30,-30,-30,-30
+  expect 200 "$grid" "${const[@]}" --data-urlencode \
+    'jsonsrc={"longitude":[0,360,-0.01,359.99],"latitude":[-30,-30,-30,-30]}'
+  expect 200 '"longitude":[-90.0000' /api/tide -d lon0=270 -d lat0=-30 -d start=2023-07-25
+  expect 400 'Invalid coordinates' "${const[@]}" -d lon=360.5 -d lat=-30
+  expect 400 '{"Error":"Invalid jsonsrc. Expected inline JSON with longitude and latitude arrays."}' \
+    /api/tide/const -d jsonsrc=null
+  echo "OK seam_checks: port $port serves v0.3.5"
+)
+
+[ "$(git -C "$SRC" rev-parse HEAD)" = "$SHA" ] \
+  && [ -z "$(git -C "$SRC" status --porcelain)" ] \
+  && git -C "$SRC" merge-base --is-ancestor "$OLD_SHA" "$SHA" \
+  && echo "OK source $SHA" && runtime_is "$OLD_SHA"
+```
+
+Both `OK` lines must appear. Then, before production:
+
+1. Take a fresh read-only baseline as in the v0.3.4 rollout: PM2 daemon, PIDs
+   and restart counts of all apps, the 15 runtime-file hashes, port 8041
+   free, certificate expiry.
+2. Run the complete suite with VM24 py311 in `$SRC`, with both store
+   symlinks, so that the real-store tests run. Install nothing.
+3. Start the canary on 8041 with the v0.3.4 canary block's Gunicorn command,
+   `--chdir "$SRC"`, and `TIDE_ZARR_PATH=$REL/data/tpxo10.zarr`; no PM2 and no
+   `--reload`. Queries away from the seam must equal production:
+
+```bash
+SMOKE=/home/odbadmin/tmp/tide-v035-$SHA-smoke
+CONST='api/tide/const?lon=122.36,-70.9137&lat=25.02,41.6212&append=z,u,v&mode=row'
+BBOX='api/tide?lon0=-158.2&lon1=-157.6&lat0=21.0&lat1=21.6&start=2023-07-25&sample=1'
+"$SRC/conf/https_smoke.sh" --host "$HOST" --mode same --prod-port 443 --out-root "$SMOKE" \
+  && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode same --prod-port 443 \
+       --out-root "$SMOKE" --query "$CONST" \
+  && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode same --prod-port 443 \
+       --out-root "$SMOKE" --query "$BBOX" \
+  && seam_checks 8041
+```
+
+Stop the canary and confirm that its PID and the 8041 listener are gone.
+
+### v0.3.5 deploy
+
+```bash
+WORK=/home/odbadmin/tmp/tide-v035-deploy-$(date +%Y%m%dT%H%M%S)
+runtime_is "$OLD_SHA" \
+  && "$SRC/conf/replace_runtime_files.sh" deploy --rel "$REL" --src "$SRC" \
+    --commit "$SHA" --work "$WORK" \
+  && "$SRC/conf/pm2_restart_check.sh" --pm2-home /home/odbadmin/.pm2 --name tide \
+  && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode prod --prod-port 443 \
+       --out-root "/home/odbadmin/tmp/tide-v035-$SHA-smoke" \
+  && seam_checks 443 && runtime_is "$SHA"
+```
+
+It is complete only if the chain ends with `OK runtime_is` for the new
+commit, the other 10 runtime files still match the baseline, `tide` has two
+workers and no new error in its log since the restart, and every other PM2
+app keeps its PID and restart count.
+
+### v0.3.5 recovery
+
+After a PM2 daemon failure, stop and report; run no `pm2` command and change
+no file. If `deploy` failed before it replaced anything ("nothing was
+replaced", or `runtime_is "$OLD_SHA"` still passes), there is nothing to
+restore. After any other failure, including a `deploy` that stopped part way,
+run this in the same shell, with the `WORK` of this attempt:
+
+```bash
+"$SRC/conf/replace_runtime_files.sh" restore --rel "$REL" --work "$WORK" \
+  && "$SRC/conf/pm2_restart_check.sh" --pm2-home /home/odbadmin/.pm2 --name tide \
+  && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode prod --prod-port 443 \
+       --out-root "/home/odbadmin/tmp/tide-v035-$SHA-smoke" \
+  && runtime_is "$OLD_SHA"
+```
+
+If this fails too, stop and report. Once v0.3.5 is live, "v0.3.4 recovery"
+below no longer applies as written: its contained version would replace only
+three of the five files. Closing `jsonsrc` again would need its own change.
+
 ## v0.3.4 rollout: jsonsrc without remote URLs (deployed 2026-12-28)
 
 This rollout ran on 2026-12-28 at
