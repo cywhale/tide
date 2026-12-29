@@ -104,8 +104,8 @@ state.write_text(json.dumps(apps))
 
 # The real process table without tide_app processes of the host, if any.
 PS = '''#!/bin/bash
-/bin/ps "$@" | awk -v b='@BOX@' '!/tide_app/ || index($0, b)'
-exit "${PIPESTATUS[0]}"
+table=$(/bin/ps "$@") || exit   # read first: a filter that already runs would list itself
+awk -v b='@BOX@' '!/tide_app/ || index($0, b)' <<< "$table"
 '''
 
 DAEMON = "import socket, sys, time; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); time.sleep(300)"
