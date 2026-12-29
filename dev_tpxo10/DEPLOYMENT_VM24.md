@@ -461,6 +461,7 @@ HOST=eco.odb.ntu.edu.tw
 REL=/home/odbadmin/python/tide_tpxo10_atlas_v2
 SRC=/home/odbadmin/tmp/tide-v036-$SHA
 SMOKE=/home/odbadmin/tmp/tide-v036-$SHA-smoke
+PRIMED=     # set by an OK of `checks prime`; without it, no deployment
 
 # source_is COMMIT: SRC is a clean checkout of it. A failing git is not "clean".
 source_is() {
@@ -475,6 +476,8 @@ tide_release() {
   "$SRC/conf/tide_stop_first.sh" "$1" --rel "$REL" --src "$SRC" \
     --commit "$SHA" --base "$OLD_SHA" --work "$WORK"
 }
+
+primed() { [ "$PRIMED" = "$SHA" ] || { echo "FAIL: no OK prime; nothing was stopped" >&2; return 1; }; }
 
 # checks MODE [PORT]: see the header of conf/tide_rollout_checks.py. It ends with
 # "OK MODE: ..." only if every check passed.
@@ -539,15 +542,25 @@ key that follows, not the response.
 ### v0.3.6 deploy
 
 Keep clear of 07:30 and 20:30, as for v0.3.5. First store known replies of
-v0.3.5, so that the checks after the purge prove something, then deploy:
+v0.3.5, so that the checks after the purge prove something:
 
 ```bash
-checks prime
+PRIMED=
+checks prime && PRIMED=$SHA
 ```
+
+| Last line | Then |
+|---|---|
+| `OK prime: ...` | deploy |
+| `RETRY prime: ... cache STALE` (or `UPDATING`, `EXPIRED`) | all replies are right, but nginx was just renewing one. Wait about 10 s and run the block once more, **once only**. Anything but `OK prime` then: stop, report |
+| `FAIL prime: ...` | an HTTP or TLS error, a wrong or malformed reply, a missing or another cache status. No second try: stop, report |
+
+Without `OK prime`, `tide` must not be stopped; the next block refuses. Do not
+purge, change nginx, or relax a check to get it.
 
 ```bash
 WORK=/home/odbadmin/tmp/tide-v036-deploy-$(date +%Y%m%dT%H%M%S)
-source_is "$SHA" && tide_release deploy \
+primed && source_is "$SHA" && tide_release deploy \
   && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode prod --prod-port 443 --out-root "$SMOKE" \
   && checks time 443
 ```
@@ -576,21 +589,25 @@ checks cache
 
 `checks cache` compares content, not only the cache status:
 
-- 06:10 UTC has the known z of -16.415 cm (v0.3.5: -13.352), and the second
-  reply is `HIT`.
+- 06:10 UTC is labelled `2026-12-29T06:10:00+00:00` and has the known z of
+  -16.415 cm (v0.3.5: the same label, -13.352). The first reply is `MISS` or
+  `HIT`, the second `HIT`.
 - Without `start`: the time is the current UTC time to 2 s and advances, z is a
   number and the same as when that time is asked for as `start`, and both
   replies are `no-store` and `MISS`.
-- Forecast for 2026-12-29 at 123.442, 25.086 in +05:45: each HIGH and LOW is
+- Forecast for 2026-12-29 at 123.442, 25.086 in +05:45: `meta.timezone`,
+  `local_date`, and every event have that offset, and each HIGH and LOW is
   within 5 minutes and 0.5 cm of a series computed every minute. v0.3.5 is 14 to
-  16 minutes late.
+  16 minutes late. The first reply is `MISS` or `HIT`, the one after a complete
+  reply `HIT`.
 - Forecast without a date: today, with valid tide events, `no-store`, `MISS`.
 - `/api/tide/const` is still `HIT`: it was not purged.
 
 A line `NOTE: USNO status: ...` means that sun/moon data is missing now. That is
 no failure: the tide is checked all the same, and such a reply must be
-`no-store`. nginx removes `X-Accel-Expires`, so only `checks time 8041`, on the
-canary, looks for it.
+`no-store` and `MISS`. If the data is back at the second request, a third one
+must be `HIT`. nginx removes `X-Accel-Expires`, so only `checks time 8041`, on
+the canary, looks for it.
 
 Without a last line `OK cache`, the deployment has not succeeded. Wait and check
 once more; if it fails again, stop and report.
@@ -637,6 +654,10 @@ runs the same `purge` command again, and then:
 sleep 35
 checks recovered-cache
 ```
+
+It wants the values, labels, and events of v0.3.5 twice, for the fixed URLs of
+`/api/tide` and the forecast: first `MISS` or `HIT`, then `HIT`. It does not ask
+for `no-store`, which v0.3.5 does not send.
 
 v0.3.5 caches "current time" replies again; that is its known behavior. A later
 deployment of v0.3.6 starts from the beginning, with a new `WORK` and another

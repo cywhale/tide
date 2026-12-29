@@ -70,8 +70,9 @@ def box(tmp_path):
 # ---------- the commands ----------
 
 def test_deploy_and_recovery_use_the_same_work_and_v035(box):
-    r, log = box.run(DEPLOY + RECOVERY)
+    r, log = box.run(PRIME + DEPLOY + RECOVERY)
     assert r.returncode == 0, r.stderr
+    assert log.pop(0) == "checks prime"
     assert [x.split()[0] for x in log] == ["tide_stop_first.sh", "https_smoke.sh", "checks",
                                            "tide_stop_first.sh", "https_smoke.sh", "checks"]
     assert (log[2], log[5]) == ("checks time 443", "checks recovered 443")
@@ -87,8 +88,15 @@ def test_deploy_and_recovery_use_the_same_work_and_v035(box):
     (DEPLOY, "tide_stop_first.sh", 1), (DEPLOY, "https_smoke.sh", 2), (CANARY, "https_smoke.sh", 1),
     ('WORK=x\n' + RECOVERY, "tide_stop_first.sh", 1), ('WORK=x\n' + RECOVERY, "https_smoke.sh", 2)])
 def test_a_failure_ends_the_chain(box, code, fail, ran):
-    r, log = box.run(code, fail)
+    r, log = box.run("PRIMED=$SHA\n" + code, fail)
     assert r.returncode != 0 and len(log) == ran
+
+
+@pytest.mark.parametrize("prime", ["", "PRIMED=$SHA\nchecks() { return 1; }\n" + PRIME, "checks() { return 3; }\n" + PRIME * 2,
+                                   "checks() { return 2; }\n" + PRIME, "PRIMED=$OLD_SHA\n"])
+def test_nothing_is_stopped_without_an_ok_of_prime(box, prime):
+    r, log = box.run(prime + DEPLOY)
+    assert r.returncode != 0 and log == [] and "FAIL: no OK prime; nothing was stopped" in r.stderr
 
 
 @pytest.mark.parametrize("state", ["status fails", "status fails with output", "rev-parse fails", "dirty", "other commit"])
@@ -104,8 +112,8 @@ def test_an_unverified_checkout_is_never_deployed(box, state):
         (box.bin / "git").write_text(f'#!/bin/bash\ncase " $* " in *" {command} "*) {output} exit 128 ;; esac\n'
                                      f'exec {shutil.which("git")} "$@"\n')
         (box.bin / "git").chmod(0o755)
-    r, log = box.run(DEPLOY)
-    assert r.returncode != 0 and "OK source" not in r.stdout and log == []
+    r, log = box.run("PRIMED=$SHA\n" + DEPLOY)
+    assert r.returncode != 0 and "no OK prime" not in r.stderr and "OK source" not in r.stdout and log == []
 
 
 def test_the_owner_runs_a_verified_root_owned_copy_as_nginx():
@@ -121,13 +129,14 @@ def test_the_owner_runs_a_verified_root_owned_copy_as_nginx():
 def test_the_purge_follows_the_checks_and_comes_before_the_acceptance():
     order = [SECTION.index(block) for block in (PREVIEW, PRIME, DEPLOY, PURGE, ACCEPT)]
     assert order == sorted(order)
-    assert (PRIME, ACCEPT, RECOVERED) == ("checks prime\n", "sleep 35\nchecks cache\n", "sleep 35\nchecks recovered-cache\n")
+    assert (PRIME, ACCEPT, RECOVERED) == ("PRIMED=\nchecks prime && PRIMED=$SHA\n", "sleep 35\nchecks cache\n", "sleep 35\nchecks recovered-cache\n")
     assert CANARY.endswith("&& checks time 8041\n")
     assert "same `purge` command again" in SECTION[SECTION.index(RECOVERY):SECTION.index(RECOVERED)]
 
 
 # ---------- the HTTP checks ----------
 
+DOWN = "USNO status: request failed"
 ASTRO = {"sundata": [{"phen": "Rise", "time": "06:28"}], "moondata": [{"phen": "Set", "time": "10:29"}]}
 
 
@@ -141,8 +150,11 @@ def app():
         pytest.skip("TPXO10 store absent")
 
     def usno(day, lat, lon, tz_param, tzinfo):
-        if client.usno_status:
-            return None, client.usno_status
+        status = client.usno_status
+        if isinstance(status, list):            # one for each request, then none
+            status = status.pop(0) if status else ""
+        if status:
+            return None, status
         return tf._read_usno(ASTRO, day, tzinfo)[0], ""
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("TIDE_ZARR_PATH", str(STORE))
@@ -153,8 +165,11 @@ def app():
             client.usno_status = ""
 
 
-def as_v035(path, body):
-    """What matters of v0.3.5: the events of +05:45 come 15 minutes late."""
+def as_v035(path, body, label):
+    """What matters of v0.3.5: the z of the full hour with the time as asked,
+    and the events of +05:45 come 15 minutes late."""
+    if path.startswith("/api/tide?"):
+        body["time"] = label
     if "/forecast" in path and "05:45" in path:
         for event in body["days"][0]["tide"]:
             event["time"] = (datetime.fromisoformat(event["time"]) + timedelta(minutes=15)).isoformat()
@@ -164,7 +179,8 @@ def as_v035(path, body):
 @pytest.fixture
 def nginx(app):
     """nginx.version is what runs behind it; nginx.purge() empties the Tide
-    entries; nginx.wrong is a cache status to report instead of the true one;
+    entries; nginx.report(path, status) gives the cache status to report instead
+    of the true one, None for no header; nginx.keeps is whether it stores;
     nginx.tamper(path, headers, body) changes a reply of the app."""
     app.usno_status = ""
 
@@ -173,14 +189,16 @@ def nginx(app):
             proxied = self.headers["X-Port"] == "443"
             stored = server.cache.get(self.path) if proxied else None
             code, headers, body = stored or server.backend(self.path)
-            if proxied and code == 200 and "x-accel-expires" not in headers:
+            if proxied and code == 200 and "x-accel-expires" not in headers and server.keeps:
                 server.cache[self.path] = code, headers, body
             self.send_response(code)
             for name in ("cache-control", "x-accel-expires"):
                 if name in headers and not (proxied and name == "x-accel-expires"):
                     self.send_header(name, headers[name])
-            if proxied:
-                self.send_header("X-Api-Cache", server.wrong or ("HIT" if stored else "MISS"))
+            status = "HIT" if stored else "MISS"
+            status = server.report(self.path, status) if server.report else status
+            if proxied and status:
+                self.send_header("X-Api-Cache", status)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -194,7 +212,7 @@ def nginx(app):
         reply = app.get(re.sub(r"(start=\d{4}-\d\d-\d\dT\d\d):\d\d", r"\1:00", path) if old else path)
         headers, body = dict(reply.headers), reply.content
         if old:
-            headers, body = {}, json.dumps(as_v035(path, reply.json())).encode()
+            headers, body = {}, json.dumps(as_v035(path, reply.json(), app.get(path).json().get("time"))).encode()
         if server.tamper and reply.status_code == 200:
             body = server.tamper(path, headers, json.loads(body))
             body = body if isinstance(body, bytes) else json.dumps(body).encode()
@@ -205,7 +223,7 @@ def nginx(app):
             del server.cache[path]
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.cache, server.version, server.backend, server.purge = {}, "v0.3.5", backend, purge
-    server.wrong = server.tamper = None
+    server.report, server.tamper, server.keeps = None, None, True
     server.url = f"http://127.0.0.1:{server.server_port}"
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server
@@ -287,13 +305,20 @@ def test_the_canary_must_send_both_headers(nginx, check):
     failed(check("checks time 8041"), "no X-Accel-Expires: 0")
 
 
-def test_missing_sun_and_moon_data_is_no_failure_but_must_not_be_kept(app, deployed, check):
-    app.usno_status = "USNO status: request failed"
+def test_missing_sun_and_moon_data_is_no_failure(app, nginx, check):
+    app.usno_status = DOWN
+    r = check(PRIME)                                            # v0.3.5 lets it be kept, too
+    passed(r, "prime")
+    nginx.version = "v0.3.6"
+    nginx.purge()
+    r = check("checks time 8041")
+    assert passed(r, "time") and f"NOTE: {DOWN}" in r.stdout
     r = check(ACCEPT)
-    assert passed(r, "cache") and "NOTE: USNO status: request failed" in r.stdout
-    deployed.purge()
-    deployed.tamper = lambda path, headers, body: headers.clear() or body if "date=" in path else body
-    failed(check(ACCEPT), "no-store is False with meta.status 'USNO status: request failed'")
+    assert passed(r, "cache") and f"NOTE: {DOWN}" in r.stdout and "no HIT of the forecast was checked" in r.stdout
+    assert not [path for path in nginx.cache if "/forecast" in path]
+    nginx.version = "v0.3.5"
+    nginx.purge()
+    passed(check(RECOVERED), "recovered-cache")
 
 
 def test_an_old_stored_forecast_is_found(deployed, check):
@@ -308,7 +333,7 @@ def test_an_old_stored_forecast_is_found(deployed, check):
 
 @pytest.mark.parametrize("wrong", ["STALE", "UPDATING", "HIT", "EXPIRED"])
 def test_other_cache_states_are_not_accepted(deployed, check, wrong):
-    deployed.wrong = wrong
+    deployed.report = lambda path, status: wrong
     failed(check(ACCEPT), f"cache {wrong}, expected")
 
 
@@ -325,6 +350,195 @@ def test_a_purged_const_is_noticed(deployed, check):
     failed(check(ACCEPT), "cache MISS, expected HIT")
 
 
+# ---------- which replies are kept (F16) ----------
+
+def reports(which, *states):
+    """The cache states of the first requests for `which`; the true ones after."""
+    states = list(states)
+    return lambda path, status: states.pop(0) if which(path) and states else status
+
+
+def is_fixed(path):
+    return path.startswith("/api/tide?") and "start=2026-12-29T06:10" in path
+
+
+def is_fraction(path):
+    return "/forecast?" in path and "05:45" in path
+
+
+NOT_KEPT = {
+    "tide": (is_fixed, "MISS", "MISS"),
+    "forecast": (is_fraction, "MISS", "MISS"),
+    "both": (lambda path: "/const" not in path, "MISS", "MISS", "MISS", "MISS"),
+    **{f"{name}, {place} {state}": (which, *["MISS"] * (place == "second"), state)
+       for name, which in (("tide", is_fixed), ("forecast", is_fraction)) for place in ("first", "second")
+       for state in (None, "STALE", "UPDATING", "EXPIRED", "BYPASS")},
+}
+
+
+@pytest.mark.parametrize("name", NOT_KEPT)
+def test_a_cache_that_does_not_work_is_noticed(nginx, check, name):
+    which, *states = NOT_KEPT[name]
+    wrong = f"cache {states[-1] or 'unknown'}, expected"
+    passed(check("checks prime"), "prime")                      # keeps /const
+    nginx.purge()
+    nginx.report = reports(which, *states)
+    failed(check(RECOVERED), wrong)
+    nginx.version = "v0.3.6"
+    nginx.purge()
+    nginx.report = reports(which, *states)
+    failed(check(ACCEPT), wrong)
+
+
+def test_prime_may_be_repeated_only_while_an_entry_is_renewed(nginx, check):
+    def result(code=PRIME):
+        r = check(code)
+        assert "OK prime" not in r.stdout or r.returncode == 0
+        return r.returncode, "RETRY prime" in r.stderr, "FAIL prime" in r.stderr
+    for which in (is_fixed, is_fraction, lambda path: "/const" in path):
+        for states in (["STALE"], ["UPDATING"], ["EXPIRED"], ["MISS", "UPDATING"], ["STALE", "STALE"]):
+            nginx.report = reports(which, *states)
+            assert result() == (3, True, False)
+            passed(check(PRIME), "prime")                       # the second try
+    # Together with anything else, it is a failure.
+    for others in ([None], ["MISS", "MISS"], ["BYPASS"], ["HIT", None]):
+        first, second = reports(is_fixed, "STALE"), reports(is_fraction, *others)
+        nginx.report = lambda path, status: second(path, first(path, status))
+        assert result() == (1, False, True)
+    for which, edit in ((is_fraction, lambda b: day(b)["tide"][3].update(height=1)), (is_fraction, lambda b: b"{"),
+                        (is_fixed, lambda b: b.update(z=[-13.4])), (is_fixed, lambda b: shift(b, minutes=-10))):
+        nginx.purge()
+        nginx.tamper, nginx.report = change(which, edit), lambda path, status: "STALE"
+        assert result() == (1, False, True)
+
+
+def without(name, which=is_fraction):
+    return lambda path, headers, body: which(path) and headers.pop(name, None) and body or body
+
+
+def test_the_canary_needs_both_headers_if_usno_fails(app, nginx, check):
+    nginx.version, app.usno_status = "v0.3.6", DOWN
+    passed(check("checks time 8041"), "time")
+    nginx.tamper = without("x-accel-expires")
+    failed(check("checks time 8041"), "05:45&check", "no X-Accel-Expires: 0")
+    nginx.tamper = without("cache-control")
+    failed(check("checks time 8041"), "no Cache-Control: no-store")
+    nginx.tamper, app.usno_status = None, ""
+    nginx.tamper = lambda path, headers, body: is_fraction(path) and headers.update({"x-accel-expires": "0"}) or body
+    failed(check("checks time 8041"), "a complete reply must not be no-store")
+
+
+def test_nginx_must_not_keep_a_forecast_without_usno(app, deployed, check):
+    app.usno_status = DOWN
+    deployed.report = reports(is_fraction, "HIT")
+    failed(check(ACCEPT), "cache HIT, expected MISS")
+    deployed.report = reports(is_fraction, "MISS", "HIT")
+    failed(check(ACCEPT), "cache HIT, expected MISS")
+    deployed.report, deployed.tamper = None, without("cache-control")
+    failed(check(ACCEPT), "no Cache-Control: no-store")
+    deployed.tamper = lambda path, headers, body: is_fraction(path) and headers.clear() or body
+    failed(check(ACCEPT), "no Cache-Control: no-store")
+
+
+def test_usno_comes_back_between_the_requests(app, deployed, check):
+    app.usno_status = [DOWN]
+    r = check(ACCEPT)
+    assert passed(r, "cache") and r.stdout.count("NOTE") == 1
+    assert [path for path in deployed.cache if is_fraction(path)]
+    for states in (["MISS", "MISS", "MISS"], ["MISS", "STALE"], ["MISS", None], ["MISS", "MISS", "UPDATING"]):
+        deployed.purge()
+        app.usno_status, deployed.report = [DOWN], reports(is_fraction, *states)
+        failed(check(ACCEPT), f"cache {states[-1] or 'unknown'}, expected")
+    # Another user's request may have stored the complete reply in between.
+    deployed.purge()
+    app.usno_status, deployed.report = [DOWN], reports(is_fraction, "MISS", "HIT", "HIT")
+    passed(check(ACCEPT), "cache")
+
+
+@pytest.mark.parametrize("states", [["", DOWN], [DOWN, "", DOWN]])
+def test_a_complete_forecast_must_be_kept_when_usno_fails_later(app, deployed, check, states):
+    app.usno_status, deployed.keeps = states, False
+    deployed.report = lambda path, status: "HIT" if is_fixed(path) or "/const" in path else status
+    failed(check(ACCEPT), "a complete reply was not kept")
+
+
+# ---------- the labels (F15) ----------
+
+def moved(text, hours):
+    return datetime.fromisoformat(text).astimezone(timezone(timedelta(hours=hours))).isoformat()
+
+
+def relabel(body):
+    """The same moments, all told in +06:00."""
+    body["meta"]["timezone"], day(body)["local_date"] = "+06:00", "2026-12-29T00:00:00+06:00"
+    return other_events(body)
+
+
+def other_events(body, which=slice(None)):
+    for event in day(body)["tide"][which]:
+        event["time"] = moved(event["time"], 6)
+
+
+def naive_event(body):
+    day(body)["tide"][2]["time"] = day(body)["tide"][2]["time"][:19]
+
+
+def next_day(body):
+    for event in day(body)["tide"]:
+        event["time"] = event["time"].replace("-29T", "-30T")
+
+
+LABELS = {
+    "all in +06:00": (is_fraction, relabel, "expected 2026-12-29T00:00:00+05:45"),
+    "events in +06:00": (is_fraction, other_events, "event without the offset +05:45"),
+    "one event in +06:00": (is_fraction, lambda b: other_events(b, slice(1, 2)), "event without the offset +05:45"),
+    "event without offset": (is_fraction, naive_event, "event without the offset +05:45"),
+    "events of the next day": (is_fraction, next_day, "event on another day"),
+    "meta.timezone +06:00": (is_fraction, lambda b: b["meta"].update(timezone="+06:00"), "meta.timezone is '+06:00'"),
+    "meta.timezone null": (is_fraction, lambda b: b["meta"].update(timezone=None), "meta.timezone is None"),
+    "meta.timezone missing": (is_fraction, lambda b: b["meta"].pop("timezone") and None, "missing or malformed"),
+    **{f"local_date {date}": (is_fraction, lambda b, date=date: day(b).update(local_date=date), text) for date, text in (
+        ("2026-12-28T00:00:00+05:45", "event on another day"), ("2026-12-29T01:00:00+05:45", "no midnight"),
+        ("2026-12-29T00:00:01+05:45", "no midnight"), ("2026-12-29T00:00:00+06:00", "meta.timezone is '+05:45'"),
+        ("2026-12-28T18:15:00+00:00", "no midnight"), ("2026-12-29T00:00:00", "no midnight"), ("2026-12-29", "no midnight"))},
+    **{f"time {label}": (is_fixed, lambda b, label=label: b.update(time=[label]),
+                         f"the time is {label}, expected 2026-12-29T06:10:00+00:00") for label in (
+        "1990-01-01T06:10:00+00:00", "2026-12-30T06:10:00+00:00", "2026-12-29T06:00:00+00:00", "2026-12-29T06:11:00+00:00",
+        "2026-12-29T06:10:01+00:00", "2026-12-29T14:10:00+08:00", "2026-12-29T06:10:00+08:00", "2026-12-29T06:10:00")},
+}
+
+
+@pytest.mark.parametrize("name", LABELS)
+def test_right_values_with_a_wrong_label_are_never_accepted(nginx, check, name):
+    which, edit, text = LABELS[name]
+    passed(check("checks prime"), "prime")                      # keeps /const
+    nginx.tamper = change(which, edit)
+    for version, commands in (("v0.3.5", (PRIME, "checks recovered 443", RECOVERED)), ("v0.3.6", ("checks time 443", ACCEPT))):
+        nginx.version = version
+        for command in commands:
+            nginx.purge()
+            failed(check(command), text)
+
+
+def test_the_real_forecast_of_another_offset_is_not_accepted(app, deployed, check):
+    """+06:00 has the first low at 02:13:17+06:00: 01:58:17+05:45, so close to
+    the right 01:58:33+05:45 that only the offset tells."""
+    def tamper(path, headers, body):
+        return app.get(path.replace("05:45", "06:00")).json() if is_fraction(path) else body
+    deployed.tamper = tamper
+    for command in ("checks time 443", "checks time 8041", ACCEPT):
+        failed(check(command), "local_date is 2026-12-29 00:00:00+06:00, expected 2026-12-29T00:00:00+05:45")
+
+
+@pytest.mark.parametrize("asked, label, wrong", [
+    ("14:10:00%2B08:00", "2026-12-29T14:10:00+08:00", "2026-12-29T06:10:00+00:00"),
+    ("06:00:00Z", "2026-12-29T06:00:00+00:00", "2026-12-29T06:10:00+00:00")])
+def test_every_fixed_query_has_its_own_label(nginx, check, asked, label, wrong):
+    nginx.version = "v0.3.6"
+    nginx.tamper = change(lambda path: f"T{asked}" in path, lambda b: b.update(time=[wrong]))
+    failed(check("checks time 443"), f"the time is {wrong}, expected {label}")
+
+
 # What the app might answer. Each case changes one kind of reply.
 
 def is_now(path):
@@ -333,10 +547,6 @@ def is_now(path):
 
 def is_today(path):
     return "/forecast?" in path and "date=" not in path
-
-
-def is_fraction(path):
-    return "/forecast?" in path and "05:45" in path
 
 
 def change(which, edit):
@@ -400,6 +610,9 @@ BAD = {
     "today: {}": (change(is_today, lambda b: {}), "missing or malformed"),
     "today: not JSON": (change(is_today, lambda b: b"OK"), "not JSON"),
     "today: another day": (change(is_today, lambda b: day(b).update(local_date="2026-12-01T00:00:00+00:00")), "another day"),
+    "today: other timezone": (change(is_today, lambda b: b["meta"].update(timezone="+08:00")), "meta.timezone is '+08:00'"),
+    "today: no midnight": (change(is_today, lambda b: day(b).update(local_date=day(b)["local_date"].replace("T00", "T01"))),
+                           "no midnight"),
     "today: height null": (change(is_today, lambda b: day(b)["tide"][0].update(height=None)), "height is not a plausible"),
     "today: unknown event": (change(is_today, lambda b: day(b)["tide"][0].update(phen="MID")), "unknown event 'MID'"),
     "today: only HIGH": (change(is_today, lambda b: [e.update(phen="HIGH") for e in day(b)["tide"]] and None), "alternating"),
