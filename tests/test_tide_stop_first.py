@@ -6,6 +6,7 @@ on a port and two workers), next to a dummy app that must never be touched.
 The dummy master logs the version of every file of the release when it starts
 and when it is stopped, so a file replaced under a running app shows up.
 """
+import hashlib
 import json
 import os
 import re
@@ -240,6 +241,13 @@ class Sandbox:
         with socket.socket() as s:
             return apps[1]["status"], s.connect_ex(("127.0.0.1", self.port)) == 0
 
+    def snapshot(self):
+        """The PM2 entries with their PIDs, the release, and WORK with its contents."""
+        files = {str(p.relative_to(self.box)): (p.read_bytes() if os.access(p, os.R_OK) else None, p.stat().st_mtime_ns)
+                 for d in (self.rel, self.work) for p in sorted(d.rglob("*")) if p.is_file()}
+        return {"apps": json.loads((self.pm2_home / "state.json").read_text()), "versions": self.versions(),
+                "files": files, "dirs": sorted(str(p) for p in self.work.rglob("*") if p.is_dir())}
+
     def actions(self):
         return [x for x in (self.box / "pm2.log").read_text().splitlines() if x != "jlist"]
 
@@ -385,8 +393,6 @@ def _added_runtime_file(box):
     (_other_commit, "is at"),
     (_work_exists, "work directory already exists"),
     (_canary_listens, "stop the canary first"),
-    (_canary_process, "other tide_app processes run"),
-    (_open_editor, "other tide_app processes run"),
     (_daemon_dead, "report to the owner"),
     (_change_outside_the_manifest, "does not replace it"),
     (_added_runtime_file, "adds or removes runtime files"),
@@ -400,9 +406,47 @@ def test_deploy_refuses_before_it_stops_tide(box, prepare, why):
     assert box.app_log() == [("start", OLD)]
 
 
-def test_the_operators_own_command_line_is_not_a_stray_process(box):
-    r = box.run("deploy", prefix=["bash", "-c", f'"$@"; exit $?   # {box.box} tide_app:app', "bash"])
-    assert r.returncode == 0, r.stderr
+# ---------- other processes when tide is about to be stopped ----------
+
+# pre_stop would kill the calling shell, too, if its command line has the word.
+CALLER = ["bash", "-c", '"$@"; exit $?   # @BOX@ tide_app:app', "bash"]
+
+
+def _caller(box):
+    return [x.replace("@BOX@", str(box.box)) for x in CALLER]
+
+
+def _tool(name, condition, result):
+    """A stand-in for a tool that gives `result` where `condition` holds."""
+    def prepare(box):
+        real = shutil.which(name)
+        if name == "ps":
+            real = str((box.bin / "ps").rename(box.bin / "real-ps"))
+        _script(box.bin / name, f'#!/bin/bash\ncase "$*" in {condition}) {result} ;; esac\nexec {real} "$@"\n')
+    prepare.__name__ = f"{name}: {result}"
+    return prepare
+
+
+@pytest.mark.parametrize("prepare, why", [
+    (_canary_process, "other tide_app processes run"),
+    (_open_editor, "other tide_app processes run"),
+    (_caller, "other tide_app processes run"),
+    (_tool("ps", "*ppid=*", "exit 1"), "cannot read the process table"),
+    (_tool("ps", "*ppid=*", "exit 0"), "cannot read the process table"),
+    (_tool("ps", "*ppid=*", "echo 1 0 init; exit 0"), "cannot read the process table"),
+    (_tool("awk", "*skip=*", "exit 2"), "cannot read the process table"),
+    (_tool("grep", "'-w -- tide_app'", "exit 2"), "cannot read the process table"),
+], ids=lambda x: getattr(x, "__name__", ""))
+@pytest.mark.parametrize("mode", ["deploy", "recover"])
+def test_tide_is_not_stopped_unless_it_is_alone(box, mode, prepare, why):
+    if mode == "recover":
+        assert box.run("deploy").returncode == 0
+        (box.box / "pm2.log").write_text("")
+    before = box.snapshot()
+    r = box.run(mode, prefix=prepare(box) or ())
+    assert why in r.stderr and "tide was not stopped and nothing was changed" in r.stderr
+    _refused(box, r, before["versions"])
+    assert box.snapshot() == before and box.tide() == ("online", True)
 
 
 def test_deploy_refuses_a_stopped_tide(box):
@@ -464,10 +508,26 @@ def test_an_interrupted_restore_can_be_repeated(box):
     _recovers(box, ["restart tide"])
 
 
-def test_an_open_editor_does_not_keep_tide_down(box):
-    assert box.run("deploy").returncode == 0
+@pytest.mark.parametrize("fail", ["cp", "mv"])
+def test_an_open_editor_does_not_keep_a_stopped_tide_down(box, fail):
+    """tide is stopped, with nothing (cp) or two files (mv) replaced."""
+    assert box.run("deploy", fail=fail, fail_from=1 if fail == "cp" else 3).returncode != 0
+    assert box.tide() == ("stopped", False)
     _open_editor(box)
-    _recovers(box)
+    r = box.run("recover", prefix=_caller(box))
+    assert r.returncode == 0, r.stderr
+    assert box.versions() == OLD and box.tide() == ("online", True)
+
+
+@pytest.mark.parametrize("fail", ["cp", "mv"])
+def test_a_leftover_worker_keeps_a_stopped_tide_down(box, fail):
+    assert box.run("deploy", fail=fail, fail_from=1 if fail == "cp" else 3).returncode != 0
+    _canary_process(box)
+    (box.box / "pm2.log").write_text("")
+    versions = box.versions()
+    r = box.run("recover")
+    assert "other tide_app:app processes run" in r.stderr
+    _refused(box, r, versions)
 
 
 def test_recover_leaves_a_healthy_base_alone(box):
@@ -489,6 +549,76 @@ def _backup_missing(box):
 def _backup_of_an_older_version(box):       # as the WORK of the v0.3.4 rollout
     for f in MANIFEST:
         (box.work / "backup" / f).write_text(f"ancient {f}\n")
+
+
+def _record(change):
+    """Rewrites WORK/backup.sha256 with change(lines)."""
+    def prepare(box):
+        record = box.work / "backup.sha256"
+        record.write_text("".join(f"{x}\n" for x in change(record.read_text().splitlines())))
+    return prepare
+
+
+def _record_missing(box):
+    (box.work / "backup.sha256").unlink()
+
+
+def _record_unreadable(box):
+    (box.work / "backup.sha256").chmod(0)
+    if os.access(box.work / "backup.sha256", os.R_OK):
+        pytest.skip("runs as root")
+
+
+def _record_is_a_directory(box):
+    _record_missing(box)
+    (box.work / "backup.sha256").mkdir()
+
+
+def _record_and_backup_of_another_version(box):
+    text = f"ancient {MANIFEST[-1]}\n"
+    (box.work / "backup" / MANIFEST[-1]).write_text(text)
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    _record(lambda lines: lines[:-1] + [f"{digest}  {MANIFEST[-1]}"])(box)
+
+
+def _backup_unreadable(box):
+    (box.work / "backup/tide_app.py").chmod(0)
+    if os.access(box.work / "backup/tide_app.py", os.R_OK):
+        pytest.skip("runs as root")
+
+
+ZERO = "0" * 64
+
+
+@pytest.mark.parametrize("prepare, why", [
+    pytest.param(_record_missing, "no backup record", id="missing"),
+    pytest.param(_record_unreadable, "cannot read the backup record", id="unreadable"),
+    pytest.param(_record_is_a_directory, "no backup record", id="directory"),
+    pytest.param(_record(lambda x: []), "backup record is missing", id="empty"),
+    pytest.param(_record(lambda x: x[:-1] + [x[-1][:40]]), "malformed line", id="truncated"),
+    pytest.param(_record(lambda x: ["checksums"] + x), "malformed line", id="malformed"),
+    pytest.param(_record(lambda x: x + x[:1]), "duplicate path", id="duplicate"),
+    pytest.param(_record(lambda x: x[1:]), "backup record is missing", id="path missing"),
+    pytest.param(_record(lambda x: x + [f"{ZERO}  src/config.py"]), "unexpected path", id="extra path"),
+    pytest.param(_record(lambda x: x + [f"{ZERO}  ../src/tide_app.py"]), "unexpected path", id="traversal"),
+    pytest.param(_record(lambda x: [ZERO + x[0][64:]] + x[1:]), "does not match its record", id="other hash"),
+    pytest.param(_record_and_backup_of_another_version, "not that of", id="consistent but not the base"),
+    pytest.param(_backup_unreadable, "missing or unreadable backup", id="backup unreadable"),
+])
+@pytest.mark.parametrize("state", ["online", "stopped"])
+def test_an_unverified_backup_changes_nothing(box, state, prepare, why):
+    """Checked before the stop: the new version keeps running with its PID."""
+    if state == "online":
+        assert box.run("deploy").returncode == 0
+    else:
+        assert box.run("deploy", fail="mv", fail_from=3).returncode != 0
+    (box.box / "pm2.log").write_text("")
+    prepare(box)
+    before = box.snapshot()
+    r = box.run("recover")
+    assert why in r.stderr and "nothing was changed" in r.stderr and "report to the owner" in r.stderr
+    _refused(box, r, before["versions"])
+    assert box.snapshot() == before and box.tide() == (state, state == "online")
 
 
 def _unknown_replaced_file(box):

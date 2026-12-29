@@ -4,6 +4,7 @@
 #
 #   replace_runtime_files.sh deploy  --rel DIR --src CHECKOUT --commit SHA --work NEW_DIR
 #   replace_runtime_files.sh restore --rel DIR --work DEPLOY_WORK_DIR
+#   replace_runtime_files.sh verify-backup --work DEPLOY_WORK_DIR
 #   replace_runtime_files.sh manifest     (prints the replaced paths, in order)
 #
 # Since v0.3.5 this runs with tide stopped, through conf/tide_stop_first.sh:
@@ -15,6 +16,8 @@
 #   overwritten) and must be on the release filesystem.
 # restore: puts back the backups recorded in WORK/backup.sha256, which must
 #   list exactly the manifest paths (see load_backup_record).
+# verify-backup: checks that record and every backup against it, as restore
+#   does, and writes nothing.
 #
 # Each file is staged inside WORK and verified against its expected SHA-256.
 # All files are staged and verified, and then every staged copy is verified
@@ -37,7 +40,7 @@ shopt -s inherit_errexit 2>/dev/null || true
 MANIFEST=(conf/start_app.sh src/dask_client_manager.py src/store_adapter.py src/tide_forecast.py tide_app.py)
 
 die() { echo "ERROR: $*" >&2; exit 1; }
-usage() { sed -n '2,31p' "$0" >&2; exit 2; }
+usage() { sed -n '2,34p' "$0" >&2; exit 2; }
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
@@ -92,6 +95,21 @@ load_backup_record() {
   done < "$1"
   for i in "${!MANIFEST[@]}"; do
     [ -n "${BACKUP_HASH[$i]}" ] || die "backup record is missing ${MANIFEST[$i]}"
+  done
+}
+
+# verify_backup: WORK holds a complete record and a matching copy of every
+# manifest file. Reads only; fills BACKUP_HASH.
+verify_backup() {
+  local i f
+  [ -f "$WORK/backup.sha256" ] || die "no backup record in $WORK"
+  [ -r "$WORK/backup.sha256" ] || die "cannot read the backup record in $WORK"
+  load_backup_record "$WORK/backup.sha256"
+  for i in "${!MANIFEST[@]}"; do
+    f=${MANIFEST[$i]}
+    [ -f "$WORK/backup/$f" ] && [ -r "$WORK/backup/$f" ] || die "missing or unreadable backup: $f"
+    [ "$(sha256_file "$WORK/backup/$f")" = "${BACKUP_HASH[$i]}" ] \
+      || die "hash mismatch for the backup of $f: it does not match its record"
   done
 }
 
@@ -189,8 +207,7 @@ cmd_deploy() {
 cmd_restore() {
   local sdir h f i s entry staged_list
   [ -n "$REL" ] && [ -n "$WORK" ] || usage
-  [ -f "$WORK/backup.sha256" ] || die "no backup record in $WORK"
-  load_backup_record "$WORK/backup.sha256"
+  verify_backup
   sdir=$(mktemp -d "$WORK/restore-staging.XXXXXX")
   same_fs "$sdir" "$REL/src" "$REL/conf"
 
@@ -212,6 +229,12 @@ cmd_restore() {
   echo "OK restore: manifest files match the backups in $WORK/backup"
 }
 
+cmd_verify_backup() {
+  [ -n "$WORK" ] || usage
+  verify_backup
+  echo "OK verify-backup: $WORK/backup matches its record"
+}
+
 [ $# -ge 1 ] || usage
 MODE=$1
 shift
@@ -229,6 +252,7 @@ done
 case "$MODE" in
   deploy) cmd_deploy ;;
   restore) cmd_restore ;;
+  verify-backup) cmd_verify_backup ;;
   manifest) printf '%s\n' "${MANIFEST[@]}" ;;
   *) usage ;;
 esac

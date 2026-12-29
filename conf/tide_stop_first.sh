@@ -21,9 +21,11 @@
 # recover: for a deploy that failed, or a NEW that starts but fails its checks.
 #   The state is decided before anything changes. If the release is exactly OLD
 #   it is only started (or left alone if online). If every replaced file is OLD
-#   or NEW, the rest is OLD, and the backups in WORK are OLD, tide is stopped,
-#   the backups are restored, and OLD is started. Anything else, or a PM2
-#   daemon that is not healthy, changes nothing: report it to the owner.
+#   or NEW, the rest is OLD, and the backups in WORK match their record and are
+#   OLD, tide is stopped, the backups are restored, and OLD is started. Anything
+#   else, or a PM2 daemon that is not healthy, changes nothing: report it to the
+#   owner.
+# Both stop tide only when no other process mentions tide_app.
 #
 # Files are never written while tide runs. Any failure exits non-zero and says
 # what to do next.
@@ -31,7 +33,7 @@ set -euo pipefail
 shopt -s inherit_errexit 2>/dev/null || true
 
 die() { echo "FAIL: $*" >&2; exit 1; }
-usage() { sed -n '2,30p' "$0" >&2; exit 2; }
+usage() { sed -n '2,31p' "$0" >&2; exit 2; }
 
 [ $# -ge 1 ] || usage
 MODE=$1
@@ -100,8 +102,9 @@ known_mixture() {   # replaced files are BASE or COMMIT, all others BASE
     return 1
   done
 }
-backup_is_base() {
+backup_is_base() {   # the record is complete, the copies match it and BASE
   local f
+  "$REPLACE" verify-backup --work "$WORK" >&2 || return 1
   for f in $MANIFEST; do
     same "$BASE" "$WORK/backup" "$f" \
       || { echo "$WORK/backup/$f is missing or not that of $BASE" >&2; return 1; }
@@ -109,22 +112,22 @@ backup_is_base() {
 }
 
 # --- processes -----------------------------------------------------------
-# strays WORD [PID]: processes that mention WORD, other than PID and its
-# children, and this script and its ancestors (an operator's `bash -c` line may
-# carry the word). Before the stop WORD is tide_app, as the entry's pre_stop
-# matches; afterwards it is tide_app:app, the app itself, so that an open
-# editor cannot keep tide down.
 APP=tide_app:app
+# strays WORD PID [mine]: processes that mention WORD, other than PID (0: none)
+# and its children and, with "mine", other than this script and its ancestors.
+# Fails if ps, awk, or grep does, or if the table lacks this script or PID.
 strays() {
-  local table
+  local table others
   table=$(ps -eo pid=,ppid=,args=) || return 1
-  awk -v p="${2:-none}" -v me="$$" '
+  others=$(awk -v p="$2" -v me="$$" -v skip="${3:-}" '
     { parent[$1] = $2; line[NR] = $0; pid[NR] = $1 }
     END {
-      while (me in parent && !(me in mine)) { mine[me]; me = parent[me] }
+      if (!(me in parent) || (p > 0 && !(p in parent))) exit 1
+      while (skip && me in parent && !(me in mine)) { mine[me]; me = parent[me] }
       for (i = 1; i <= NR; i++)
-        if (pid[i] != p && parent[pid[i]] != p && !(pid[i] in mine)) print line[i]
-    }' <<< "$table" | { grep -w -- "$1" || true; }
+        if (!(p > 0 && (pid[i] == p || parent[pid[i]] == p)) && !(pid[i] in mine)) print line[i]
+    }' <<< "$table") || return 1
+  grep -w -- "$1" <<< "$others" || [ $? = 1 ]
 }
 no_strays() {
   local found
@@ -149,8 +152,21 @@ check_stopped() {
   local s
   s=$(life status) || die "cannot read the PM2 state of tide"
   [[ $s == "stopped 0 "* ]] || die "tide is not stopped: $s"
-  no_strays "$APP"
+  no_strays "$APP" 0 mine
   port_is_free "$PORT" || die "port $PORT is still in use"
+}
+# stop_tide PID NEXT: the only place that stops tide. Its PM2 entry has a
+# pre_stop that kills whatever mentions the word tide_app. PM2 5.4.2 never runs
+# it, but do not rely on that: refuse while anything but tide itself mentions
+# the word, the shells that called this script included. Once tide is stopped
+# only the app itself (tide_app:app) counts, so that an open editor cannot keep
+# tide down.
+stop_tide() {
+  NEXT="NEXT: tide was not stopped and nothing was changed. When no other process mentions tide_app (the calling shell included), run this again."
+  no_strays tide_app "$1"
+  NEXT=$2
+  life stop
+  check_stopped
 }
 start_and_check() {
   local pid table workers waited=0
@@ -164,7 +180,7 @@ start_and_check() {
   table=$(ps -eo pid=,ppid=,args=) || die "cannot read the process table"
   workers=$(awk -v p="$pid" '$2 == p' <<< "$table" | grep -cw -- "$APP" || true)
   [ "$workers" = 2 ] || die "tide has $workers workers, expected 2"
-  no_strays "$APP" "$pid"
+  no_strays "$APP" "$pid" mine
 }
 
 # --- checks common to both modes; nothing changes here -------------------
@@ -191,12 +207,9 @@ if [ "$MODE" = deploy ]; then
     in_manifest "$f" || die "$f changes but $REPLACE does not replace it"
   done
   pid=$(life pid) || die "tide is not online"
-  no_strays tide_app "$pid"
   port_is_free "$CANARY_PORT" || die "port $CANARY_PORT is in use: stop the canary first"
 
-  NEXT="NEXT: tide may be stopped. Run '$0 recover' with the same options; do not restore or start by hand."
-  life stop
-  check_stopped
+  stop_tide "$pid" "NEXT: tide may be stopped. Run '$0 recover' with the same options; do not restore or start by hand."
   release_is "$BASE" || die "the release changed while tide was stopping"
   "$REPLACE" deploy --rel "$REL" --src "$SRC" --commit "$COMMIT" --work "$WORK"
   release_is "$COMMIT" || die "the release is not exactly $COMMIT"
@@ -209,18 +222,18 @@ NEXT="NEXT: stop here and report to the owner; run no pm2 command and write no f
 restore=no
 if ! release_is "$BASE" 2>/dev/null; then
   known_mixture || die "unknown runtime file; nothing was changed"
-  backup_is_base || die "the backups are not $BASE; nothing was changed"
+  backup_is_base || die "the backups are not verified as $BASE; nothing was changed"
   restore=yes
 elif [[ $state == online\ * ]]; then
   echo "OK recover: the release is $BASE and tide is online; nothing to do"
   exit 0
 fi
-if [[ $state != stopped\ * ]]; then
+if [[ $state == stopped\ * ]]; then
+  check_stopped
+else
   read -r _ pid _ <<< "$state"
-  no_strays "$APP" "$pid"
-  life stop
+  stop_tide "$pid" "$NEXT"
 fi
-check_stopped
 if [ "$restore" = yes ]; then
   "$REPLACE" restore --rel "$REL" --work "$WORK"
 fi

@@ -530,8 +530,10 @@ source_is "$SHA" && tide_release deploy \
 ```
 
 Before it stops `tide`, the script checks that all 15 runtime files are
-v0.3.4, that the canary and every other `tide_app` process are gone, and that
-the PM2 daemon and `tide` are healthy. It replaces the five files only when no
+v0.3.4, that the PM2 daemon and `tide` are healthy, and that the canary and
+every other process that mentions `tide_app` are gone. That includes an editor
+with `tide_app.py` open and a calling shell with the word in its command line,
+as the entry's `pre_stop` would match them. It replaces the five files only when no
 old worker is left and port 8040 is free, checks all 15 files again, starts
 `tide`, and checks the py311 Gunicorn, two workers, the listener, and that no
 other PM2 app changed.
@@ -555,13 +557,18 @@ tide_release recover \
 | State found | What `recover` does |
 |---|---|
 | all files v0.3.4, `tide` stopped | starts it |
-| some or all of the five files new, backups are v0.3.4 | stops `tide` if needed, restores, checks all files, starts it |
+| some or all of the five files new, backups verified | stops `tide` if needed, restores, checks all files, starts it |
 | all files v0.3.4, `tide` online | nothing |
 | an unknown file, unverified backups, or an unhealthy PM2 daemon | refuses, changes nothing |
+| `tide` not stopped and another process mentions `tide_app` | refuses, changes nothing; end that process and run it again |
 
-It never writes a file while `tide` runs. If it refuses or fails, stop and
-report to the owner: run no `pm2` command and copy no file by hand, even if an
-error of an inner script names a `restore` command.
+Backups are verified before the stop: `backup.sha256` lists exactly the five
+files, every copy matches it, and every copy is v0.3.4. Once `tide` is
+stopped, only a leftover `tide_app:app` process blocks the start.
+
+It never writes a file while `tide` runs. If it refuses for any other reason,
+or fails, stop and report to the owner: run no `pm2` command and copy no file
+by hand, even if an error of an inner script names a `restore` command.
 
 Once v0.3.5 is live, "v0.3.4 recovery"
 below no longer applies as written: its contained version would replace only
