@@ -147,7 +147,8 @@ the current time or on incomplete data must send `NO_STORE`
 
 Tests: `tests/test_tide_stop_first.py` (the whole sequence and its failures,
 with dummy apps), `tests/test_v035_runbook.py` and
-`tests/test_v036_runbook.py` (the runbook's commands),
+`tests/test_v036_runbook.py` (the runbook's commands and
+`conf/tide_rollout_checks.py`, its HTTP checks),
 `tests/test_tide_cache_purge.py` (the purge, on made-up cache files),
 `tests/test_stop_first_scripts.py`, and `tests/test_ops_scripts.py`.
 

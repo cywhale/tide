@@ -428,7 +428,7 @@ configuration changes.
 
 | Status | Item |
 |---|---|
-| Done locally | the suite with both stores; six-file deploy, failures, and recovery with dummy apps; the blocks below against stubs; the purge on made-up files and in an offline nginx 1.30.9 container |
+| Done locally | the suite with both stores; six-file deploy, failures, and recovery with dummy apps; the blocks below, with the checks against a local stand-in for nginx and the real store; the purge on made-up files and in an offline nginx 1.30.9 container |
 | Not done, on VM24 | the suite with py311; the canary; the rehearsal on the real PM2 5.4.2 with an isolated `PM2_HOME`; the read-only preview of the real cache |
 | Not given | the owner's authorization for any step on VM24. Each step below needs it |
 
@@ -476,80 +476,11 @@ tide_release() {
     --commit "$SHA" --base "$OLD_SHA" --work "$WORK"
 }
 
-# expect STATUS TEXT PORT PATH [curl query arguments]: one request over
-# verified HTTPS. TEXT must be in the headers or the body. Sets `reply`, and
-# `cache` to what nginx says (HIT, MISS, STALE, ...; empty on the canary).
-expect() {
-  local status=$1 text=$2 port=$3 path=$4 code
-  shift 4
-  reply=$(curl -sSi --max-time 60 --resolve "$HOST:$port:127.0.0.1" -G "$@" \
-            "https://$HOST:$port$path") || { echo "FAIL curl: $path $*" >&2; return 1; }
-  reply=${reply//$'\r'/}
-  code=$(awk 'NR == 1 { print $2 }' <<< "$reply")
-  cache=$(awk 'tolower($1) == "x-api-cache:" { print $2; exit }' <<< "$reply")
-  [ "$code" = "$status" ] || { echo "FAIL $path $*: HTTP $code, expected $status" >&2; return 1; }
-  case "$reply" in *"$text"*) ;; *) echo "FAIL $path $*: no $text" >&2; return 1 ;; esac
+# checks MODE [PORT]: see the header of conf/tide_rollout_checks.py. It ends with
+# "OK MODE: ..." only if every check passed.
+checks() {
+  /home/odbadmin/.pyenv/versions/py311/bin/python -I "$SRC/conf/tide_rollout_checks.py" "$@"
 }
-
-# The checks below run in a subshell, which the first failure ends.
-must() { expect "$@" || exit 1; }
-fail() { echo "FAIL $*" >&2; exit 1; }
-
-POINT=(-d lon0=123.124 -d lat0=23.241 -d mode=truncate)
-AT_0610=(/api/tide "${POINT[@]}" -d start=2026-12-29T06:10:00.000Z)
-CONST=(/api/tide/const -d lon=123.124 -d lat=23.241 -d constituent=m2 -d mode=object)
-NEW_Z='"z":[-16.415'     # 06:10 UTC
-OLD_Z='"z":[-13.352'     # 06:00 UTC, which v0.3.5 returns for 06:10, too
-
-# time_checks PORT: the running code is v0.3.6. The extra parameter makes every
-# URL new, so that no cached reply answers; it says nothing about the cache.
-time_checks() (
-  port=$1
-  new=(-d "check=$(date +%s)")
-  must 200 "$NEW_Z" "$port" "${AT_0610[@]}" "${new[@]}"
-  must 200 "$NEW_Z" "$port" /api/tide "${POINT[@]}" "${new[@]}" \
-    --data-urlencode start=2026-12-29T14:10:00+08:00
-  must 200 "$OLD_Z" "$port" /api/tide "${POINT[@]}" "${new[@]}" -d start=2026-12-29T06:00:00Z
-  must 400 'Invalid start datetime format' "$port" /api/tide "${POINT[@]}" "${new[@]}" \
-    --data-urlencode 'start=2026-12-29 14+08:60'
-  must 400 'Invalid tz' "$port" /api/tide/forecast -d lon=123.124 -d lat=23.241 "${new[@]}" \
-    -d date=2026-12-29 --data-urlencode tz=+14:01
-  must 200 no-store "$port" /api/tide "${POINT[@]}" "${new[@]}"
-  echo "OK time_checks: port $port serves v0.3.6"
-)
-
-# current PATH...: a reply about now, not from the cache. Prints its first time.
-current() {
-  local before after time
-  before=$(date -u +%Y-%m-%dT%H:%M)
-  expect 200 '"time":["' 443 "$@" || return 1
-  after=$(date -u +%Y-%m-%dT%H:%M)
-  time=${reply#*'"time":["'}
-  time=${time%%'"'*}
-  case "$time" in "$before"* | "$after"*) ;; *) echo "FAIL $*: old time $time" >&2; return 1 ;; esac
-  [ "$cache" = MISS ] || { echo "FAIL $*: cache $cache, expected MISS" >&2; return 1; }
-  echo "$time"
-}
-
-# cache_checks: what users get on 443 after the purge. STALE and UPDATING are
-# old replies as much as HIT, so values and times are compared.
-cache_checks() (
-  must 200 "$NEW_Z" 443 "${AT_0610[@]}"
-  must 200 "$NEW_Z" 443 "${AT_0610[@]}"
-  [ "$cache" = HIT ] || fail "fixed time: cache $cache, expected HIT"
-  first=$(current /api/tide "${POINT[@]}") || exit 1
-  sleep 2
-  second=$(current /api/tide "${POINT[@]}") || exit 1
-  [ "$first" != "$second" ] || fail "the current time stands still"
-  for _ in 1 2; do
-    day=$(date -u +%Y-%m-%d)
-    must 200 "\"local_date\":\"$day" 443 /api/tide/forecast -d lon=123.124 -d lat=23.241
-    [ "$cache" = MISS ] || fail "forecast: cache $cache, expected MISS"
-  done
-  must 200 '"grid_lon"' 443 "${CONST[@]}"
-  [ "$cache" = HIT ] || fail "const: cache $cache, expected HIT: was it purged?"
-  echo "OK cache_checks"
-)
 
 source_is "$SHA"
 ```
@@ -567,7 +498,7 @@ equal production:
        --query 'api/tide/const?lon=122.36,-70.9137&lat=25.02,41.6212&append=z,u,v&mode=row' \
   && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode same --prod-port 443 --out-root "$SMOKE" \
        --query 'api/tide?lon0=-158.2&lon1=-157.6&lat0=21.0&lat1=21.6&start=2023-07-25&sample=1' \
-  && time_checks 8041
+  && checks time 8041
 ```
 
 Stop the canary and confirm that its PID and the 8041 listener are gone.
@@ -611,17 +542,17 @@ Keep clear of 07:30 and 20:30, as for v0.3.5. First store known replies of
 v0.3.5, so that the checks after the purge prove something, then deploy:
 
 ```bash
-expect 200 "$OLD_Z" 443 "${AT_0610[@]}" && expect 200 '"grid_lon"' 443 "${CONST[@]}"
+checks prime
 ```
 
 ```bash
 WORK=/home/odbadmin/tmp/tide-v036-deploy-$(date +%Y%m%dT%H%M%S)
 source_is "$SHA" && tide_release deploy \
   && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode prod --prod-port 443 --out-root "$SMOKE" \
-  && time_checks 443
+  && checks time 443
 ```
 
-If the chain does not end with `OK time_checks`, go to "v0.3.6 recovery". Users
+If the chain does not end with `OK time`, go to "v0.3.6 recovery". Users
 still get old cached values now, so the owner purges at once:
 
 ```bash
@@ -640,11 +571,29 @@ from that and is no guarantee, which is why the values are checked:
 
 ```bash
 sleep 35
-cache_checks
+checks cache
 ```
 
-An old value or time means that the deployment has not succeeded, whatever the
-cache status says. Wait and check once more; if it stays, stop and report.
+`checks cache` compares content, not only the cache status:
+
+- 06:10 UTC has the known z of -16.415 cm (v0.3.5: -13.352), and the second
+  reply is `HIT`.
+- Without `start`: the time is the current UTC time to 2 s and advances, z is a
+  number and the same as when that time is asked for as `start`, and both
+  replies are `no-store` and `MISS`.
+- Forecast for 2026-12-29 at 123.442, 25.086 in +05:45: each HIGH and LOW is
+  within 5 minutes and 0.5 cm of a series computed every minute. v0.3.5 is 14 to
+  16 minutes late.
+- Forecast without a date: today, with valid tide events, `no-store`, `MISS`.
+- `/api/tide/const` is still `HIT`: it was not purged.
+
+A line `NOTE: USNO status: ...` means that sun/moon data is missing now. That is
+no failure: the tide is checked all the same, and such a reply must be
+`no-store`. nginx removes `X-Accel-Expires`, so only `checks time 8041`, on the
+canary, looks for it.
+
+Without a last line `OK cache`, the deployment has not succeeded. Wait and check
+once more; if it fails again, stop and report.
 
 Then compare by hand: one cached URL each of MHW, GHRSST, and WOA23 is still
 `HIT`; the same four Tide queries through `service.oc.ntu.edu.tw` agree; the
@@ -674,8 +623,7 @@ run this in the same shell with the `WORK` of this attempt:
 ```bash
 tide_release recover \
   && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode prod --prod-port 443 --out-root "$SMOKE" \
-  && expect 200 "$OLD_Z" 443 "${AT_0610[@]}" -d "check=$(date +%s)" \
-  && echo "OK recovered: 443 serves v0.3.5"
+  && checks recovered 443
 ```
 
 The states it handles are those in the table of "v0.3.5 recovery", with
@@ -687,7 +635,7 @@ runs the same `purge` command again, and then:
 
 ```bash
 sleep 35
-expect 200 "$OLD_Z" 443 "${AT_0610[@]}" && echo "OK recovered: the cache serves v0.3.5"
+checks recovered-cache
 ```
 
 v0.3.5 caches "current time" replies again; that is its known behavior. A later
