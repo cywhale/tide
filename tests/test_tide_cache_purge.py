@@ -5,8 +5,8 @@ import importlib.util
 import os
 import struct
 import sys
-import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +16,11 @@ purge = importlib.util.module_from_spec(spec)
 dont_write, sys.dont_write_bytecode = sys.dont_write_bytecode, True     # leave no conf/__pycache__
 spec.loader.exec_module(purge)
 sys.dont_write_bytecode = dont_write
+
+# The purge starts at this fixed time and every file gets an explicit one: Linux
+# may stamp a new file some milliseconds behind time.time().
+STARTED = 1_800_000_000 * 10**9     # ns
+BEFORE, AFTER = STARTED - 100 * 10**9, STARTED + 10**9
 
 HOST = "eco.odb.ntu.edu.tw"
 TIDE = [HOST + path for path in (
@@ -30,19 +35,18 @@ OTHER = ["other.example/api/tide?x=1", "192.0.2.1/api/tide/forecast", HOST + "./
          HOST + "/api/%74ide?x=1", HOST + "/api/x/../tide?x=1", HOST + "/api/tide/?x=1"]
 
 
-def put(cache, key, body=b'{"z":[1]}', name=None, version=5, header_start=None, body_start=None, old=True):
+def put(cache, key, body=b'{"z":[1]}', name=None, version=5, header_start=None, body_start=None, written=BEFORE):
     key = key.encode()
     name = name or hashlib.md5(key).hexdigest()
     path = cache / name[-1] / name[-3:-1] / name
     path.parent.mkdir(parents=True, exist_ok=True)
     reply = b"HTTP/1.1 200 OK\r\n\r\n"
     end = 343 + len(key)
-    head = struct.pack("=QqqqqqIHHHB", version, 1 << 40, 0, 0, -1, int(time.time()), 0, 0,
+    head = struct.pack("=QqqqqqIHHHB", version, 1 << 40, 0, 0, -1, STARTED // 10**9, 0, 0,
                        end if header_start is None else header_start,
                        end + len(reply) if body_start is None else body_start, 0).ljust(336, b"\0")
     path.write_bytes(head + b"\nKEY: " + key + b"\n" + reply + body)
-    if old:
-        os.utime(path, (time.time() - 100,) * 2)
+    os.utime(path, ns=(written, written))
     return path
 
 
@@ -51,6 +55,7 @@ def cache(tmp_path, monkeypatch):
     path = tmp_path / "cache"
     path.mkdir(mode=0o700)
     monkeypatch.setattr(purge, "CACHE", str(path))
+    monkeypatch.setattr(purge, "time", SimpleNamespace(time=lambda: STARTED / 1e9))     # in that module only
     return path
 
 
@@ -207,8 +212,8 @@ def test_entries_replaced_expired_or_written_meanwhile(cache, monkeypatch, capsy
 
     def second():
         expired.unlink()
-        put(cache, TIDE[1], body=b"newer", old=False)
-    between_scans(monkeypatch, {2: second, 3: lambda: put(cache, TIDE[2], old=False)})
+        put(cache, TIDE[1], body=b"newer", written=AFTER)
+    between_scans(monkeypatch, {2: second, 3: lambda: put(cache, TIDE[2], written=AFTER)})
     assert purge.main(["purge"]) == 0
     assert "OK purge: removed 1; 1 are new" in capsys.readouterr().out
     assert expired.exists() and not replaced.exists()
@@ -222,9 +227,16 @@ def test_an_old_entry_left_behind_is_not_success(cache, monkeypatch, capsys):
     assert "1 entries from before this run" in err and "1 entries were removed" in err and "OK" not in out
 
 
+@pytest.mark.parametrize("offset, code", [(-1, 4), (0, 0)])
+def test_the_limit_between_old_and_new_is_the_start(cache, monkeypatch, offset, code):
+    put(cache, TIDE[1])
+    between_scans(monkeypatch, {3: lambda: put(cache, TIDE[2], written=STARTED + offset)})
+    assert purge.main(["purge"]) == code
+
+
 def test_an_unconfirmed_key_during_the_purge_is_not_success(cache, monkeypatch, capsys):
     put(cache, TIDE[1])
-    between_scans(monkeypatch, {3: lambda: put(cache, OTHER[0], old=False)})
+    between_scans(monkeypatch, {3: lambda: put(cache, OTHER[0], written=AFTER)})
     assert purge.main(["purge"]) == 4
     assert "need confirming" in capsys.readouterr().err
 
