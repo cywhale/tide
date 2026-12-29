@@ -115,10 +115,12 @@ than hand-typed commands. The renames together are not one transaction: if
 Exception: the v0.3.4 rollout never restores v0.3.3, which still fetches
 remote URLs. Its own recovery section in `dev_tpxo10/DEPLOYMENT_VM24.md`
 takes precedence over that rule and over the script's `restore` hints.
-The script replaces files in import order and restores in reverse, because
-`--reload` can start a worker between two renames: a new runtime module must
-keep working with the previous version of the files that import it, and must be
-added to `MANIFEST` (the script cannot add a file the release does not have).
+From v0.3.5 on, deploy and recover only through `conf/tide_stop_first.sh`,
+which stops `tide` (and no other app) around the replacement: with `--reload`,
+a running worker can hold an old module and import a new one that needs its
+new version. It takes precedence over the `restore` and
+`pm2_restart_check.sh` rules here. A changed runtime module must be in
+`MANIFEST` (the script cannot add a file the release does not have).
 That script and `conf/https_smoke.sh` are fail-fast and covered by
 `tests/test_ops_scripts.py`. Run both from the merged checkout
 (they are not deployed). A deployment is not complete until

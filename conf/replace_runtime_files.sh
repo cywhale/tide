@@ -4,6 +4,11 @@
 #
 #   replace_runtime_files.sh deploy  --rel DIR --src CHECKOUT --commit SHA --work NEW_DIR
 #   replace_runtime_files.sh restore --rel DIR --work DEPLOY_WORK_DIR
+#   replace_runtime_files.sh manifest     (prints the replaced paths, in order)
+#
+# Since v0.3.5 this runs with tide stopped, through conf/tide_stop_first.sh:
+# with several modules in the manifest, a running --reload worker can hold an
+# old module and import a new one that needs its new version.
 #
 # deploy: SRC must be a checkout at COMMIT. The expected hash of each file is
 #   its blob at that commit. WORK must not exist yet (earlier backups are never
@@ -21,10 +26,9 @@
 # far in place, and the error names the restore command to run before
 # anything else. Any failure exits non-zero.
 #
-# The --reload Gunicorn may start a worker between two renames, so the order
-# matters: a file is deployed after the modules it imports, and restore runs in
-# the reverse order. New modules must therefore keep working with the previous
-# callers. Restart the app afterwards to end on one version in every worker.
+# A file is deployed after the modules it imports, and restore runs in the
+# reverse order. This limits what an interrupted run leaves; it does not make
+# replacing files under a running worker safe.
 set -euo pipefail
 # bash >= 4.4: keep errexit inside $(...); critical steps also check explicitly.
 shopt -s inherit_errexit 2>/dev/null || true
@@ -33,7 +37,7 @@ shopt -s inherit_errexit 2>/dev/null || true
 MANIFEST=(conf/start_app.sh src/dask_client_manager.py src/store_adapter.py src/tide_forecast.py tide_app.py)
 
 die() { echo "ERROR: $*" >&2; exit 1; }
-usage() { sed -n '2,27p' "$0" >&2; exit 2; }
+usage() { sed -n '2,31p' "$0" >&2; exit 2; }
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
@@ -225,5 +229,6 @@ done
 case "$MODE" in
   deploy) cmd_deploy ;;
   restore) cmd_restore ;;
+  manifest) printf '%s\n' "${MANIFEST[@]}" ;;
   *) usage ;;
 esac

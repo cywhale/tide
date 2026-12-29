@@ -420,26 +420,20 @@ API version stays v1.1.0. Three runtime files change: `src/store_adapter.py`,
 configuration changes. Every step needs the owner's authorization for this
 rollout.
 
-**Mixed versions.** Gunicorn runs with `--reload`, so a worker may start
-between two renames. `conf/replace_runtime_files.sh` therefore deploys in
-import order: the adapter, then the forecast, then `tide_app.py`; `restore`
-runs in reverse. Rehearsed locally on the real TPXO10 store with the runtime's
-Gunicorn options, continuous requests, and new workers forced after every
-single file: each intermediate state served every request with unchanged
-results away from the fixed cases. The opposite order does not work: a new
-`tide_app.py` with the v0.3.4 adapter fails to import, and the Gunicorn master
-exits. Never copy these files by hand.
+**Stop first.** Unlike earlier rollouts, `tide` is stopped while its files are
+replaced; it is down for about a minute. With `--reload`, a worker that
+already holds the v0.3.4 `src.store_adapter` can import the new
+`src.tide_forecast`, which needs a name the old module lacks, and fail. No
+file order prevents that. `conf/tide_stop_first.sh` runs the whole sequence
+and is the only way to deploy or recover v0.3.5. It stops and starts the PM2
+app `tide` and no other, through `conf/pm2_app_lifecycle.sh`. Do not use
+`pm2_restart_check.sh` here: PM2 5.4.2 need not raise the restart count of a
+stopped app that starts.
 
-In that rehearsal (gunicorn 23.0.0, uvicorn 0.38.0) `--reload` only logged
-"Worker reloading": the running workers kept the old code. Whether VM24's
-versions do the same was not checked. Either way the deployment is not live,
-and not on one version, until the restart in the chain below.
-
-**Recovery target.** Recovery is `restore` of this rollout's `WORK`, whose
-backups are v0.3.4, with the `jsonsrc` fix. `runtime_is "$OLD_SHA"` proves
-that before anything is replaced. Never use the `WORK` of the v0.3.4 rollout
-(its backups are v0.3.3, which fetches remote URLs), and do not deploy from a
-v0.3.4 checkout: its script knows only three of the five manifest files.
+**Recovery target.** v0.3.4, with the `jsonsrc` fix. The script compares the
+release and this rollout's backups with that commit before it writes, and
+refuses an older base. Never use the `WORK` of the v0.3.4 rollout: its backups
+are v0.3.3, which fetches remote URLs.
 
 ### v0.3.5 setup and checks
 
@@ -453,16 +447,19 @@ HOST=eco.odb.ntu.edu.tw
 REL=/home/odbadmin/python/tide_tpxo10_atlas_v2
 SRC=/home/odbadmin/tmp/tide-v035-$SHA
 
-# runtime_is COMMIT: every manifest file in the release is the one of COMMIT.
-runtime_is() (
-  set -o pipefail
-  for f in conf/start_app.sh src/dask_client_manager.py src/store_adapter.py \
-           src/tide_forecast.py tide_app.py; do
-    git -C "$SRC" show "$1:$f" | cmp - "$REL/$f" \
-      || { echo "FAIL runtime_is $1: $f" >&2; exit 1; }
-  done
-  echo "OK runtime_is $1"
-)
+# source_is COMMIT: SRC is a clean checkout of it. A failing git is not "clean".
+source_is() {
+  local head changes
+  head=$(git -C "$SRC" rev-parse HEAD) && [ "$head" = "$1" ] \
+    && changes=$(git -C "$SRC" status --porcelain) && [ -z "$changes" ] \
+    && echo "OK source $1"
+}
+
+# tide_release deploy|recover: see the header of conf/tide_stop_first.sh.
+tide_release() {
+  "$SRC/conf/tide_stop_first.sh" "$1" --rel "$REL" --src "$SRC" \
+    --commit "$SHA" --base "$OLD_SHA" --work "$WORK"
+}
 
 # seam_checks PORT: v0.3.5 answers on PORT, over verified HTTPS, and jsonsrc
 # still takes inline JSON only. Sends no URL in jsonsrc.
@@ -485,18 +482,19 @@ seam_checks() (
     'jsonsrc={"longitude":[0,360,-0.01,359.99],"latitude":[-30,-30,-30,-30]}'
   expect 200 '"longitude":[-90.0000' /api/tide -d lon0=270 -d lat0=-30 -d start=2023-07-25
   expect 400 'Invalid coordinates' "${const[@]}" -d lon=360.5 -d lat=-30
+  bbox=(/api/tide -d lat0=-30 -d lat1=-29.9 -d sample=5 -d mode=truncate -d start=2023-07-25)
+  expect 200 '"longitude":[179.8,' "${bbox[@]}" -d lon0=179.8 -d lon1=-179.8
+  expect 200 '"longitude":[-0.2,' "${bbox[@]}" -d lon0=359.8 -d lon1=0.2
+  expect 400 'full circle' "${bbox[@]}" -d lon0=360 -d lon1=0
   expect 400 '{"Error":"Invalid jsonsrc. Expected inline JSON with longitude and latitude arrays."}' \
     /api/tide/const -d jsonsrc=null
   echo "OK seam_checks: port $port serves v0.3.5"
 )
 
-[ "$(git -C "$SRC" rev-parse HEAD)" = "$SHA" ] \
-  && [ -z "$(git -C "$SRC" status --porcelain)" ] \
-  && git -C "$SRC" merge-base --is-ancestor "$OLD_SHA" "$SHA" \
-  && echo "OK source $SHA" && runtime_is "$OLD_SHA"
+source_is "$SHA"
 ```
 
-Both `OK` lines must appear. Then, before production:
+The `OK source` line must appear. Then, before production:
 
 1. Take a fresh read-only baseline as in the v0.3.4 rollout: PM2 daemon, PIDs
    and restart counts of all apps, the 15 runtime-file hashes, port 8041
@@ -525,37 +523,47 @@ Stop the canary and confirm that its PID and the 8041 listener are gone.
 
 ```bash
 WORK=/home/odbadmin/tmp/tide-v035-deploy-$(date +%Y%m%dT%H%M%S)
-runtime_is "$OLD_SHA" \
-  && "$SRC/conf/replace_runtime_files.sh" deploy --rel "$REL" --src "$SRC" \
-    --commit "$SHA" --work "$WORK" \
-  && "$SRC/conf/pm2_restart_check.sh" --pm2-home /home/odbadmin/.pm2 --name tide \
+source_is "$SHA" && tide_release deploy \
   && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode prod --prod-port 443 \
        --out-root "/home/odbadmin/tmp/tide-v035-$SHA-smoke" \
-  && seam_checks 443 && runtime_is "$SHA"
+  && seam_checks 443
 ```
 
-It is complete only if the chain ends with `OK runtime_is` for the new
-commit, the other 10 runtime files still match the baseline, `tide` has two
-workers and no new error in its log since the restart, and every other PM2
-app keeps its PID and restart count.
+Before it stops `tide`, the script checks that all 15 runtime files are
+v0.3.4, that the canary and every other `tide_app` process are gone, and that
+the PM2 daemon and `tide` are healthy. It replaces the five files only when no
+old worker is left and port 8040 is free, checks all 15 files again, starts
+`tide`, and checks the py311 Gunicorn, two workers, the listener, and that no
+other PM2 app changed.
+
+The deployment is complete only if the chain ends with `OK seam_checks`,
+`tide` has no new error in its log, and the baseline of the other services
+(PIDs, restart counts, HTTPS) is unchanged.
 
 ### v0.3.5 recovery
 
-After a PM2 daemon failure, stop and report; run no `pm2` command and change
-no file. If `deploy` failed before it replaced anything ("nothing was
-replaced", or `runtime_is "$OLD_SHA"` still passes), there is nothing to
-restore. After any other failure, including a `deploy` that stopped part way,
-run this in the same shell, with the `WORK` of this attempt:
+If the script refused before the stop, nothing has changed and `tide` still
+runs v0.3.4: fix the cause. After any later failure, a failed smoke check
+included, run this in the same shell with the `WORK` of this attempt:
 
 ```bash
-"$SRC/conf/replace_runtime_files.sh" restore --rel "$REL" --work "$WORK" \
-  && "$SRC/conf/pm2_restart_check.sh" --pm2-home /home/odbadmin/.pm2 --name tide \
+tide_release recover \
   && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode prod --prod-port 443 \
-       --out-root "/home/odbadmin/tmp/tide-v035-$SHA-smoke" \
-  && runtime_is "$OLD_SHA"
+       --out-root "/home/odbadmin/tmp/tide-v035-$SHA-smoke"
 ```
 
-If this fails too, stop and report. Once v0.3.5 is live, "v0.3.4 recovery"
+| State found | What `recover` does |
+|---|---|
+| all files v0.3.4, `tide` stopped | starts it |
+| some or all of the five files new, backups are v0.3.4 | stops `tide` if needed, restores, checks all files, starts it |
+| all files v0.3.4, `tide` online | nothing |
+| an unknown file, unverified backups, or an unhealthy PM2 daemon | refuses, changes nothing |
+
+It never writes a file while `tide` runs. If it refuses or fails, stop and
+report to the owner: run no `pm2` command and copy no file by hand, even if an
+error of an inner script names a `restore` command.
+
+Once v0.3.5 is live, "v0.3.4 recovery"
 below no longer applies as written: its contained version would replace only
 three of the five files. Closing `jsonsrc` again would need its own change.
 
