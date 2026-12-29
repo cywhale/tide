@@ -1,13 +1,17 @@
+import re
+from datetime import datetime, timedelta, timezone
+
 import numpy as np
 import numpy.ma as ma
+import pandas as pd
+from dateutil.parser import parse as parse_date
 from scipy.interpolate import RectBivariateSpline
 from pyTMD.io import model, GOT, ATLAS
 from pyTMD import predict
-from timescale.time import convert_calendar_dates, datetime_to_list
-# from pyTMD.time import convert_calendar_dates, datetime_to_list after pyTMD 2.1.2
+from timescale.time import convert_calendar_dates
+# from pyTMD.time import convert_calendar_dates after pyTMD 2.1.2
 # from pyTMD.load_constituent import load_constituent #deprecated after pyTMD 2.1.2
 import pyTMD.arguments
-from datetime import timedelta
 
 
 # Create model object
@@ -42,18 +46,111 @@ def get_tide_constants(lon, lat, tide_model, model_name, isCurrModel=False):
 
 
 def get_tide_time(start_date, end_date):
-    # Generate a list of every hour between start and end date
-    dtime = []
+    """Every hour from start_date to end_date, as days since 1992-01-01 UTC for
+    the prediction, and as given for the labels. Aware times are converted to
+    UTC; naive times are UTC. Microseconds count."""
+    hour = timedelta(hours=1)
+    count = (end_date - start_date) // hour + 1 if start_date <= end_date else 0
+    dtime = [start_date + k * hour for k in range(count)]
     tide_time = []
-    while start_date <= end_date:
-        dtime.append(start_date)
-        dtlist = datetime_to_list(start_date)
+    for moment in dtime:
+        if moment.tzinfo is not None:
+            moment = moment.astimezone(timezone.utc)
         tide_time.append(convert_calendar_dates(
-            dtlist[0], dtlist[1], dtlist[2], dtlist[3]))
-        start_date += timedelta(hours=1)
+            moment.year, moment.month, moment.day, moment.hour, moment.minute,
+            moment.second + moment.microsecond / 1e6))
+    return np.array(tide_time), dtime
 
-    tide_time = np.array(tide_time)
-    return tide_time, dtime
+
+# ---------- times in a query ----------
+
+_HOUR = r"(?:[01]\d|2[0-3])"
+_MINUTE = r"[0-5]\d"
+_DATE = r"\d{4}-\d{2}-\d{2}"
+_SECONDS = r"(?::\d{2}(?:\.\d{1,9})?)?"
+# The only form known to name a fixed moment; its offset is a subset of _OFFSET.
+_FIXED = re.compile(
+    rf"{_DATE}(?:[T ]\d{{2}}(?::\d{{2}}{_SECONDS})?(?:Z|[+-]{_HOUR}(?::?{_MINUTE})?)?)?", re.ASCII)
+# "+08:00" sent without %2B arrives as " 08:00".
+_LOST_PLUS = re.compile(rf"({_DATE}[T ]\d{{2}}:\d{{2}}{_SECONDS}) ({_HOUR}:{_MINUTE})", re.ASCII)
+_OFFSET = re.compile(rf"([+-])({_HOUR}|\d)(?::?({_MINUTE}))?", re.ASCII)
+_AFTER_CLOCK = re.compile(      # what may be an offset: a sign and digits after a time of day
+    r"(?:\d:\d{2}(?::\d{2})?|T\d{1,2}(?:\d{2}){0,2}|(?:^|\s)\d{1,2})(?:[.,]\d+)?"
+    r"\s?(?:[ap]m?)?\s?([+-][\d:]+)(?!\S)", re.ASCII | re.IGNORECASE)
+_TWO_TIMES = re.compile(rf"\d:\d{{2}}.*\s\d{{1,2}}:\d{{2}}|{_DATE}[T ]\d{{2}}\s+\d{{1,2}}:\d{{2}}", re.ASCII)
+_UTC_AND_SIGN = re.compile(r"(?:utc|gmt|(?<![a-z])z)\s*[+-]", re.IGNORECASE)
+_TIME_FIRST = re.compile(r"\d{1,2}:")
+_UTC_NAMES = {"utc", "gmt", "z"}
+_WORDS = _UTC_NAMES | set(
+    "t am pm a p q h hour hours m minute minutes s second seconds at on and ad of st nd rd th "
+    "mon monday tue tuesday wed wednesday thu thursday fri friday sat saturday sun sunday "
+    "jan january feb february mar march apr april may jun june jul july aug august "
+    "sep sept september oct october nov november dec december".split())
+
+
+def parse_query_time(text: str, now: datetime) -> tuple[pd.Timestamp, bool]:
+    """The time `text` names, and whether it is known to be a fixed moment:
+    a reply to anything else must not be cached.
+
+    now: the current time, naive UTC. A result without an offset is UTC.
+    Raises ValueError or OverflowError for what is not a time, has an ambiguous
+    or illegal offset, or does not fit in nanoseconds (1677 to 2262).
+    """
+    if text in ("now", "today"):
+        return pd.Timestamp(now), False
+    lost = _LOST_PLUS.fullmatch(text)
+    if lost:
+        text = "+".join(lost.groups())
+    if _FIXED.fullmatch(text):
+        return pd.to_datetime(text), True
+
+    words = {word.lower() for word in re.findall(r"[^\W\d_]+", text)}
+    if not words <= _WORDS:
+        raise ValueError("unknown word or time zone name")
+    if _TWO_TIMES.search(text):
+        raise ValueError("more than one time of day")
+    if _UTC_AND_SIGN.search(text):
+        raise ValueError("ambiguous offset")
+    parsed = text
+    if _TIME_FIRST.match(text):     # pandas would take a missing date from the host's clock
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        parsed = parse_date(text, default=midnight).isoformat()
+    value = pd.to_datetime(parsed)
+    if value is pd.NaT:
+        raise ValueError("not a time")
+    _check_offset(text, value.utcoffset(), bool(words & _UTC_NAMES))
+    return value, False
+
+
+def _check_offset(text, parsed, names_utc):
+    """The parsed offset must be written in the text: parsers read +08:60 as
+    +09:00, and UTC+8 as -08:00."""
+    written = []
+    for token in _AFTER_CLOCK.findall(text):
+        match = _OFFSET.fullmatch(token)
+        if not match:
+            raise ValueError("illegal offset")
+        sign, hours, minutes = match.groups()
+        offset = timedelta(hours=int(hours), minutes=int(minutes or 0))
+        written.append(-offset if sign == "-" else offset)
+    if parsed is None:
+        legal = "+" not in text
+    elif names_utc:
+        legal = not written and parsed == timedelta(0)
+    else:
+        legal = parsed in written
+    if not legal:
+        raise ValueError("ambiguous offset")
+
+
+def query_span(start: pd.Timestamp, end: pd.Timestamp, limit: timedelta) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """The two times in order and at most `limit` apart, both written with the
+    offset of the earlier one. Raises ValueError if that cannot express the
+    later one (within a day of the end of the nanosecond range)."""
+    if start.value > end.value:                 # UTC nanoseconds
+        start, end = end, start
+    span = min(end.value - start.value, limit // timedelta(microseconds=1) * 1000)
+    return start, start + pd.Timedelta(span, "ns")
 
 
 # calculate complex phase in radians for Euler's

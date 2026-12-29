@@ -31,7 +31,8 @@ def _reference_text() -> str:
     return REFERENCE_TEXT
 USNO_ENDPOINT = "https://aa.usno.navy.mil/api/rstt/oneday"
 USNO_CACHE_TTL_SECONDS = 6 * 3600  # 6 hours
-TZ_PATTERN = re.compile(r"^([+-]?)(\d{1,2})(?::(\d{2}))?$")
+TZ_PATTERN = re.compile(r"([+-]?)(\d{1,2}):([0-5]\d)")
+TZ_MINUTES = (-12 * 60, 14 * 60)
 
 forecast_router = APIRouter(tags=["Tide"])
 _usno_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
@@ -114,13 +115,12 @@ def tide_forecast(
     local_start = datetime(
         local_day.year, local_day.month, local_day.day, tzinfo=tzinfo
     )
-    local_end = local_start + timedelta(hours=23, minutes=59, seconds=59)
-    start_utc = local_start.astimezone(timezone.utc)
-    end_utc = local_end.astimezone(timezone.utc)
-
-    # pad one hour on both ends so extrema at the boundaries still get neighbors
-    calc_start = start_utc - timedelta(hours=1)
-    calc_end = end_utc + timedelta(hours=1)
+    try:
+        # pad one hour on both ends so extrema at the boundaries still get neighbors
+        calc_start = (local_start - timedelta(hours=1)).astimezone(timezone.utc)
+        calc_end = (local_start + timedelta(hours=24, minutes=59, seconds=59)).astimezone(timezone.utc)
+    except OverflowError as exc:    # the first or last day that datetime can hold
+        raise _invalid_date() from exc
     tide_time, tide_datetimes = get_tide_time(calc_start, calc_end)
 
     z_amp, z_ph = _select_point_constants(lon, lat)
@@ -186,29 +186,30 @@ def _signed_longitude(lon: float) -> float:
 def _parse_timezone(
     tz_value: Union[str, float, int]
 ) -> Tuple[timezone, str, str]:
-    if isinstance(tz_value, (int, float)):
-        minutes_total = int(round(float(tz_value) * 60))
+    tz_text = str(tz_value).strip()
+    match = TZ_PATTERN.fullmatch(tz_text)
+    if tz_text.upper() in ("", "Z"):
+        minutes_exact = 0.0
+    elif match:
+        minutes_exact = int(match.group(2)) * 60.0 + int(match.group(3))
+        if match.group(1) == "-":
+            minutes_exact = -minutes_exact
     else:
-        tz_text = str(tz_value or "").strip()
-        if tz_text.upper() == "Z" or tz_text == "":
-            minutes_total = 0
-        else:
-            match = TZ_PATTERN.fullmatch(tz_text)
-            if match:
-                sign = -1 if match.group(1) == "-" else 1
-                hours = int(match.group(2))
-                minutes = int(match.group(3) or 0)
-                minutes_total = sign * (hours * 60 + minutes)
-            else:
-                try:
-                    minutes_total = int(round(float(tz_text) * 60))
-                except ValueError as exc:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Invalid tz format. Use ±HH:MM or numeric hours.",
-                    ) from exc
+        try:
+            minutes_exact = float(tz_text) * 60
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid tz format. Use ±HH:MM or numeric hours.",
+            ) from exc
+    # Before rounding, and false for nan.
+    if not TZ_MINUTES[0] <= minutes_exact <= TZ_MINUTES[1]:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid tz. It must be between -12:00 and +14:00.",
+        )
 
-    minutes_total = max(-12 * 60, min(14 * 60, minutes_total))
+    minutes_total = round(minutes_exact)
     tzinfo = timezone(timedelta(minutes=minutes_total))
     sign = "+" if minutes_total >= 0 else "-"
     abs_minutes = abs(minutes_total)
@@ -224,15 +225,17 @@ def _parse_timezone(
     return tzinfo, label, request_value
 
 
+def _invalid_date() -> HTTPException:
+    return HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD.")
+
+
 def _resolve_local_day(date_str: Optional[str], tzinfo: timezone) -> date_cls:
     if not date_str:
         return datetime.now(tz=tzinfo).date()
     try:
         parsed = datetime.strptime(date_str, "%Y-%m-%d")
     except ValueError as exc:
-        raise HTTPException(
-            status_code=400, detail="Invalid date format. Use YYYY-MM-DD."
-        ) from exc
+        raise _invalid_date() from exc
     return parsed.date()
 
 
