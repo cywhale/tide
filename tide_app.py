@@ -205,17 +205,26 @@ def _query_example(value):
     return {"example": value}
 
 
-@app.get("/api/tide", tags=["Tide"], summary="Query tide height and tidal current")
+def _bad_request(description, example):
+    """OpenAPI metadata only: documents the HTTP 400 replies of an endpoint."""
+    return {400: {"description": description, "content": {"application/json": {"example": example}}}}
+
+
+@app.get("/api/tide", tags=["Tide"], summary="Query tide height and tidal current",
+         responses=_bad_request(
+             "Invalid coordinates, bbox longitudes, dates, `append`, or `constituent`; a point with no grid cell "
+             "within `tol`; or a bbox that selects no cells or exceeds the cell cap.",
+             {"detail": COORDINATE_ERROR}))
 async def get_tide(
     lon0: float = Query(...,
-                        description="Longitude of a point, or one end of a bbox, in [-180, 180] or [0, 360] (270 = -90).",
+                        description="Longitude of a point or the first bbox endpoint, in [-180, 180] or [0, 360].",
                         json_schema_extra=_query_example(-157.86453)),
-    lat0: float = Query(..., description="Minimum latitude, range: [-90, 90]",
+    lat0: float = Query(..., description="Latitude of a point or the first bbox endpoint, in [-90, 90].",
                         json_schema_extra=_query_example(21.303333)),
     lon1: Optional[float] = Query(
-        None, description="Other end of a bbox, in the same convention as lon0. lon0 < lon1 is used as given; lon0 > lon1 means the shorter way, at most 180 degrees: 170 to -170 crosses 180, 350 to 10 crosses 0, and 125 to 120 equals 120 to 125."),
+        None, description="Longitude of the second bbox endpoint, using the same convention as lon0."),
     lat1: Optional[float] = Query(
-        None, description="Maximum latitude for bbox/map queries, range: [-90, 90]"),
+        None, description="Latitude of the second bbox endpoint, in [-90, 90]."),
     start: Optional[str] = Query(
         None, description="Start datetime (UTC). If omitted, current datetime is used.",
         json_schema_extra=_query_example("2023-07-25T00:00:00")),
@@ -224,14 +233,14 @@ async def get_tide(
         json_schema_extra=_query_example("2023-07-26T00:00:00")),
     sample: Optional[int] = Query(
         None,
-        description="Stride for bbox/map output grid. Default 5 when omitted. sample=1 returns every selected grid cell and may hit MAX_BBOX_CELLS=500000."),
+        description="Grid sampling stride for bbox queries. Default: 5. sample=1 returns every selected grid cell."),
     mode: Optional[str] = Query(
         None,
-        description="Optional comma-separated modes. `truncate` rounds lon/lat to 5 decimals and values to 3 decimals; `nearest` enables nearest-point tolerance behavior.",
+        description="Optional comma-separated modes. `truncate` rounds lon/lat to 5 decimals and values to 3 decimals. `nearest` is accepted for compatibility and has no effect: point queries always use the nearest grid cell.",
         json_schema_extra=_query_example("truncate")),
     tol: Optional[float] = Query(
         None,
-        description="Nearest-point tolerance in degrees. Default half a grid cell (1/60 degree); a given positive value is a strict limit, at most 0.25 degree."),
+        description="Nearest-point tolerance in degrees. Default: half a grid cell. Maximum: 0.25."),
     append: Optional[str] = Query(
         None, description="Comma-separated fields. Default `z`. Allowed fields: z,u,v. Invalid/missing model cells are omitted; all-missing requests return {}.",
         json_schema_extra=_query_example("z")),
@@ -246,10 +255,15 @@ async def get_tide(
     * One-point tide height (<= 30 days, hourly): `/api/tide?lon0=-157.86453&lat0=21.303333&start=2023-07-25&end=2023-07-26`
     * Small bbox map: `/api/tide?lon0=-158.2&lon1=-157.6&lat0=21.0&lat1=21.6&start=2023-07-25T00:00:00&sample=5`
     * Units: z tide height is cm; u and v tidal-current components are cm/s.
-    * Large maps are capped at MAX_BBOX_CELLS=500000 after applying sample.
-    * Longitudes may be in [-180, 180] or [0, 360]; other or non-finite coordinates return HTTP 400. Output longitudes are the model grid in (-180, 180].
-    * Bbox longitudes: `lon0=170&lon1=-170` (20 degrees across 180), `lon0=350&lon1=10` (20 degrees across 0), `lon0=-170&lon1=170` (340 degrees, as given), `lon0=0&lon1=360` or `lon0=-180&lon1=180` (full circle). A reversed full circle, or one longitude below 0 with the other above 180, returns HTTP 400.
-    * A bbox over 45 degrees in both directions, or over 2025 square degrees, is cut to the first 45 degrees eastward and northward; the full circle is no exception.
+
+    #### Longitudes and bounding boxes
+    * Longitudes may be in [-180, 180] or [0, 360]. Output longitudes are the model grid in (-180, 180].
+    * A bbox needs both `lon1` and `lat1`. Without both, or if it is under one grid cell in both directions, the query is the point `lon0`, `lat0`.
+    * If `lon0` < `lon1`, the bbox runs eastward as given, however wide: -170 to 170 is 340 degrees.
+    * If `lon0` > `lon1`, it is the shorter way between them: 125 to 120 is the same as 120 to 125, 350 to 10 is 20 degrees across 0, and 170 to -170 is 20 degrees across 180. Exactly 180 degrees apart, it runs from the smaller to the larger value.
+    * Full circle: 0 to 360 or -180 to 180. The reverse returns HTTP 400, as does mixing the conventions (one longitude below 0 and the other above 180).
+    * A bbox over 45 degrees in both directions, or over 2025 square degrees, is cut to at most 45 degrees east and north of its southwest corner. Its width is measured along the way described above; the full circle is no exception.
+    * Large maps are capped at MAX_BBOX_CELLS (default 500000), counted after applying `sample`.
     """
 
     if append is None:
@@ -657,16 +671,21 @@ def get_constituent(adapter, dsub, lon, lat, vars=['amp', 'ph'],
     return out
 
 
-@app.get("/api/tide/const", tags=["Tide"], summary="Get harmonic constituents of the TPXO model")
+@app.get("/api/tide/const", tags=["Tide"], summary="Get harmonic constituents of the TPXO model",
+         responses=_bad_request(
+             "Missing, malformed, or unequal `lon`/`lat` lists, or an invalid `jsonsrc`: `{\"Error\": ...}`. "
+             "Invalid coordinates, `append`, or `constituent`, or a point with no grid cell within `tol`: "
+             "`{\"detail\": ...}`.",
+             JSONSRC_ERROR))
 async def get_tide_const(
     request: Request,
     lon: Optional[str] = Query(
             None,
-            description="comma-separated longitude values, each in [-180, 180] or [0, 360] (270 = -90). One of lon/lat and jsonsrc should be specified as longitude/latitude input.",
+            description="Comma-separated longitudes in [-180, 180] or [0, 360].",
             json_schema_extra=_query_example("-157.86453,-70.9137")),
     lat: Optional[str] = Query(
             None,
-            description="comma-separated latitude values in [-90, 90]. One of lon/lat and jsonsrc should be specified as longitude/latitude input.",
+            description="Comma-separated latitudes in [-90, 90].",
             json_schema_extra=_query_example("21.303333,41.6212")),
     mode: Optional[str] = Query(
         None,
@@ -674,7 +693,7 @@ async def get_tide_const(
         json_schema_extra=_query_example("row")),
     tol: Optional[float] = Query(
         None,
-        description="Nearest-point tolerance in degrees. Default half a grid cell (1/60 degree); a given positive value is a strict limit, at most 0.25 degree."),
+        description="Nearest-point tolerance in degrees. Default: half a grid cell. Maximum: 0.25."),
     append: Optional[str] = Query(
         None, description="Comma-separated fields. Default `z`. Allowed fields: z,u,v. z constants are tide height; u/v constants are current components.",
         json_schema_extra=_query_example("z,u,v")),
@@ -687,15 +706,16 @@ async def get_tide_const(
         json_schema_extra=_query_example("amp,ph")),
     jsonsrc: Optional[str] = Query(
         None,
-        description='Optional. Inline JSON object with `longitude` and `latitude` arrays of equal length, used instead of lon/lat when given. ' +
-                    'At most 256 points and 8192 bytes after URL decoding. A URL is not accepted: pass the JSON content itself.\n' +
-                    'Example: {"longitude":[122.36,122.47,122.56,122.66],"latitude":[25.02,24.82,24.72,24.62]}')
+        description="Inline JSON with longitude and latitude arrays. Remote URLs are not accepted.")
 ):
     """
     Query harmonic constituents from the TPXO global tide model (TPXO10-atlas-v2 by default) by longitude/latitude.
 
     #### Usage
     * `/api/tide/const?lon=-157.86453,-70.9137&lat=21.303333,41.6212&constituent=m2,k1&complex=amp,ph&append=z,u,v&mode=row`
+    * Give the points either as `lon` and `lat`, paired in order and equal in number, or as a non-empty `jsonsrc`, which is then used instead of `lon`/`lat`.
+    * `jsonsrc` is inline JSON with `longitude` and `latitude` arrays of equal length, e.g. `{"longitude":[122.36,122.47],"latitude":[25.02,24.82]}` (URL-encoded): at most 256 points and 8192 bytes after URL decoding. Remote URLs are not accepted.
+    * Longitudes may be in [-180, 180] or [0, 360]: 270 is the same as -90, and 360 as 0.
     * `longitude`/`latitude` are returned as given; `grid_lon`/`grid_lat` are the selected model grid cell, with `grid_lon` in [0, 360].
     """
     if len(request.query_params.getlist("jsonsrc")) > 1:

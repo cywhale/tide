@@ -72,11 +72,15 @@ class TideForecastResponse(BaseModel):
     "/api/tide/forecast",
     response_model=TideForecastResponse,
     summary="Daily tide extremes (high tide/low tide) plus sun/moon phases/events",
+    responses={400: {   # documentation only
+        "description": "Invalid coordinates, `date`, or `tz`, or a point outside the tide grid coverage.",
+        "content": {"application/json": {"example": {"detail": COORDINATE_ERROR}}},
+    }},
 )
 def tide_forecast(
     lon: float = Query(
         ...,
-        description="Longitude in degrees, in [-180, 180] or [0, 360] (e.g. 270 = -90)",
+        description="Longitude in degrees, in [-180, 180] or [0, 360].",
         json_schema_extra={"example": 123.442},
     ),
     lat: float = Query(
@@ -101,7 +105,8 @@ def tide_forecast(
     Sun/moon data courtesy of the U.S. Navy Astronomical Applications Dept. (USNO API: https://aa.usno.navy.mil/data/api).
 
     #### Usage
-    * e.g. `/api/tide/forecast?lon=123.442&lat=25.086&date=2025-01-11&tz=+08:00`
+    * e.g. `/api/tide/forecast?lon=123.442&lat=25.086&date=2025-01-11&tz=%2B08:00`
+    * Equivalent longitudes, such as 270 and -90, give the same forecast; `meta.lon` is the longitude as given.
     """
     _validate_coordinates(lon, lat)
     tzinfo, tz_label, tz_request = _parse_timezone(tz)
