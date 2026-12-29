@@ -52,9 +52,10 @@ plus a hot patch of two Tide files). API version: v1.1.0.
 - Runtime store: `data/tpxo10.zarr` (TPXO10-atlas-v2).
 - Rollback store: `/home/odbadmin/python/tide/data/tpxo9.zarr`
   (TPXO9-atlas-v5), served by the current runtime (see "Rollback").
-- Shared Dask: `tls://127.0.0.1:8786`. Tide no longer connects; its old
-  `tide-client` credentials remain on the host and were not retired by this
-  deployment.
+- Shared Dask: the scheduler and worker were retired on 2026-12-28. Neither
+  Tide nor MHW uses a Dask client, and Tide deployments do not depend on Dask.
+  `/home/odbadmin/python/conf/DASK_TLS_RUNBOOK.md` on the host is kept as
+  history and for a possible later restoration.
 
 The legacy `~/python/tide` checkout (pre-v0.3.0 code) is kept unchanged
 because it holds the TPXO9 store. Its code is not a standard rollback path
@@ -499,9 +500,21 @@ The `OK source` line must appear. Then, before production:
 1. Take a fresh read-only baseline as in the v0.3.4 rollout: PM2 daemon, PIDs
    and restart counts of all apps, the 15 runtime-file hashes, port 8041
    free, certificate expiry.
-2. Run the complete suite with VM24 py311 in `$SRC`, with both store
+2. Confirm that the running PM2 daemon is 5.4.2:
+   `ps -o args= -p "$(cat /home/odbadmin/.pm2/pm2.pid)"` prints
+   `PM2 v5.4.2: God Daemon (/home/odbadmin/.pm2)`. With any other version, stop:
+   establish first whether that version runs `pre_stop`, which would kill every
+   process that mentions `tide_app`. Do not change the production
+   `conf/ecosystem.config.js`.
+3. Rehearse `conf/tide_stop_first.sh deploy` and `recover` on PM2 5.4.2 with an
+   isolated `PM2_HOME` and dummy apps without `pre_stop`, in their own release
+   directory and on their own port. The script reads the process table of the
+   whole host and refuses while it shows production's `tide_app` processes, so
+   the rehearsal needs a view without them, such as the `ps` stand-in of
+   `tests/test_tide_stop_first.py`. Never use that stand-in for the deployment.
+4. Run the complete suite with VM24 py311 in `$SRC`, with both store
    symlinks, so that the real-store tests run. Install nothing.
-3. Start the canary on 8041 with the v0.3.4 canary block's Gunicorn command,
+5. Start the canary on 8041 with the v0.3.4 canary block's Gunicorn command,
    `--chdir "$SRC"`, and `TIDE_ZARR_PATH=$REL/data/tpxo10.zarr`; no PM2 and no
    `--reload`. Queries away from the seam must equal production:
 

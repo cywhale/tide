@@ -87,13 +87,10 @@ Never fetch a URL supplied in a request. `/api/tide/const` parses `jsonsrc`
 only as bounded inline JSON (`parse_jsonsrc()` in `tide_app.py`);
 `tests/test_const_jsonsrc.py` checks that no request reaches the network.
 
-The shared Dask scheduler remains mutual-TLS and loopback-only for services
-that use it, including MHW. This Tide change removes only the Tide API's
-client and its `tide-client` credential requirement; it does not stop or
-reconfigure the scheduler, worker, MHW client, or their credentials. The
-`src/dask_client_manager.py` module remains as a no-op compatibility shim;
-the Tide Dask-client removal is deployed. Never commit Dask or HTTPS
-credentials.
+The shared Dask scheduler and worker on VM24 were retired on 2026-12-28.
+Neither Tide nor MHW uses a Dask client any more, and no Tide deployment
+depends on Dask. `src/dask_client_manager.py` remains as a no-op compatibility
+shim. Never commit Dask or HTTPS credentials.
 
 ## Production Notes
 VM24 production serves TPXO10 from the non-git release directory
@@ -101,8 +98,9 @@ VM24 production serves TPXO10 from the non-git release directory
 checkout. The legacy checkout still holds the TPXO9 store used for rollback,
 but its old code is not TLS-compliant and is not a standard rollback path.
 Operator details, rollback commands, and their verification status live in
-`dev_tpxo10/DEPLOYMENT_VM24.md`; host-level Dask TLS operations live in the
-VM24 runbook `/home/odbadmin/python/conf/DASK_TLS_RUNBOOK.md`.
+`dev_tpxo10/DEPLOYMENT_VM24.md`; the VM24 runbook
+`/home/odbadmin/python/conf/DASK_TLS_RUNBOOK.md` is kept as history and for a
+possible later restoration of Dask.
 
 The production runtime is v0.3.4 / API v1.1.0, deployed on 2026-12-28
 (PR #15: `jsonsrc` takes inline JSON only). v0.3.5 is prepared, not deployed.
@@ -138,9 +136,9 @@ Tests: `tests/test_tide_stop_first.py` (the whole sequence and its failures,
 with dummy apps), `tests/test_v035_runbook.py` (the runbook's commands),
 `tests/test_stop_first_scripts.py`, and `tests/test_ops_scripts.py`.
 
-Never `pip install` into the shared VM24 py311 by hand. It also serves MHW
-and the Dask scheduler and worker, and Tide and MHW run with `--reload`, so
-they reload as soon as package files change. The owner-authorized Zarr
+Never `pip install` into the shared VM24 py311 by hand. It also serves MHW,
+and Tide and MHW run with `--reload`, so they reload as soon as package files
+change. The owner-authorized Zarr
 2.18.7 alignment was applied to the shared VM24 py311 on 2026-11-03 through
 `conf/py311_zarr_align.sh`. The validated stop-first order stopped MHW, Tide,
 the Dask worker, and the Dask scheduler with
