@@ -16,6 +16,9 @@ plus a hot patch of two Tide files). API version: v1.1.0.
 - v0.3.4 / API v1.1.0 (`jsonsrc` without remote URLs; PR #15, merge commit
   `680ec33942928dc383dba2a05c2b5866dd323e66`): deployed to production on
   2026-12-28. See "v0.3.4 rollout" and the deployment evidence.
+- v0.3.5 / API v1.1.0 (circular longitude selection; PR #17, deployed from the
+  PR #18 merge commit `4ec98e01d32760527e5fcdf416941e2256619deb`): deployed to
+  production on 2026-12-29. See "v0.3.5 rollout" and the deployment evidence.
 - Shared py311 maintenance, 2026-11-03: Zarr aligned from 2.18.6 to 2.18.7,
   and no other package changed. This was not a release and not a runtime
   deployment; see "Py311 Zarr alignment".
@@ -29,9 +32,10 @@ plus a hot patch of two Tide files). API version: v1.1.0.
   files (`tide_app.py`, `__init__.py`, `src/*.py`, `conf/start_app.sh`,
   `conf/ecosystem.config.js`) with the deployed commit. Docs, tests, and
   notebooks are not deployed and may lag.
-- Code: v0.3.4 since 2026-12-28: `tide_app.py` from PR #15, merge commit
-  `680ec33`; every other runtime file is unchanged from v0.3.3.
-- Earlier code: the Dask-client-removal runtime manifest from PR #11, merge commit
+- Code: v0.3.5 since 2026-12-29, commit `4ec98e0`: `src/store_adapter.py`,
+  `src/tide_forecast.py`, and `tide_app.py` changed from v0.3.4.
+- Earlier code: v0.3.4 (`tide_app.py` from PR #15, merge commit `680ec33`) from
+  2026-12-28. The Dask-client-removal runtime manifest from PR #11, merge commit
   `f9c1e47f14f3048a5a04d117c4cb8c05943bc5f8`, was deployed on 2026-11-09
   and is designated v0.3.3 / API v1.1.0. Before the v0.3.2 deployment it ran
   v0.3.1 plus the 2026-10-24 Dask TLS hot patch of `conf/start_app.sh` and
@@ -413,7 +417,16 @@ matched the commit. No service was stopped, started, or restarted, and no
   See "MHW facts for the maintenance" and "MHW restart and post-restart
   smoke".
 
-## v0.3.5 rollout: longitude selection (prepared, not deployed)
+## v0.3.5 rollout: longitude selection (deployed 2026-12-29)
+
+This rollout ran on 2026-12-29 at
+`4ec98e01d32760527e5fcdf416941e2256619deb`. The rehearsal, the suite, the
+canary, and every completion check passed, `tide` was down for about 15 s, and
+no recovery was needed. The evidence is in
+`dev_tpxo10/deployment/2026-12-29_v035_longitude.md`. The procedure below is
+kept for audit, and its recovery section applies while v0.3.5 is live: `SHA`
+is the commit above, and `WORK` is
+`/home/odbadmin/tmp/tide-v035-deploy-20261229T132240`.
 
 v0.3.5 changes how longitudes select grid cells (see `change_log.md`); the
 API version stays v1.1.0. Three runtime files change: `src/store_adapter.py`,
@@ -534,6 +547,10 @@ Stop the canary and confirm that its PID and the 8041 listener are gone.
 
 ### v0.3.5 deploy
 
+Keep clear of 07:30 and 20:30: the daily `ghrsst` data jobs start then and can
+restart the PM2 app `ghrsst`. The script fails if another PM2 app changes while
+it works, possibly with `tide` stopped.
+
 ```bash
 WORK=/home/odbadmin/tmp/tide-v035-deploy-$(date +%Y%m%dT%H%M%S)
 source_is "$SHA" && tide_release deploy \
@@ -583,7 +600,7 @@ It never writes a file while `tide` runs. If it refuses for any other reason,
 or fails, stop and report to the owner: run no `pm2` command and copy no file
 by hand, even if an error of an inner script names a `restore` command.
 
-Once v0.3.5 is live, "v0.3.4 recovery"
+Now that v0.3.5 is live, "v0.3.4 recovery"
 below no longer applies as written: its contained version would replace only
 three of the five files. Closing `jsonsrc` again would need its own change.
 
@@ -593,7 +610,8 @@ This rollout ran on 2026-12-28 at
 `680ec33942928dc383dba2a05c2b5866dd323e66`. Both suites, both canaries, and
 every completion check passed, and no recovery was needed. The evidence is in
 `dev_tpxo10/deployment/2026-12-28_v034_jsonsrc.md`. The procedure below is
-kept for audit and because its recovery section still applies to v0.3.4.
+kept for audit. Do not use its recovery section while v0.3.5 is live; see
+"v0.3.5 recovery".
 
 v0.3.4 removes remote URL input from `/api/tide/const` `jsonsrc`; the API
 version stays v1.1.0. Only `tide_app.py` changes. The other two manifest

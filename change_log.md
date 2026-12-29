@@ -1,4 +1,4 @@
-#### ver 0.3.5 / API v1.1.0 (not yet deployed) Fix longitude selection around 0 degrees and above 180
+#### ver 0.3.5 / API v1.1.0 (production deployed 2026-12-29) Fix longitude selection around 0 degrees and above 180
 
     -- Every point query now selects the nearest model grid cell around the circle, in one place (`src/store_adapter.py`). Before, `/api/tide/const` rejected a whole request containing lon=0, `/api/tide` and `/api/tide/forecast` used the cell at 0.033 for lon=0 to 0.0167, and `/api/tide` and `/api/tide/const` silently returned the values at 180 for longitudes above 180. The forecast rejected those.
     -- Longitudes may be given in [-180, 180] or [0, 360] on all endpoints, including the forecast. Out-of-range or non-finite coordinates return HTTP 400; before, `/api/tide` and `/api/tide/const` moved them to the nearest limit.
