@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from src.model_utils import get_tide_time, get_tide_series, get_tide_map
 import src.config as config
 from src import store_adapter
-from src.store_adapter import get_zarr_path
+from src.store_adapter import COORDINATE_ERROR, get_zarr_path, valid_lonlat
 from src.query_planner import plan_bbox, get_max_bbox_cells, BboxCapError, EmptyBboxError
 from src.tide_forecast import forecast_router
 
@@ -84,26 +84,15 @@ async def custom_swagger_ui_html():
 
 ### Global variables: config.py ###
 
-def to_global_lonlat(lon: float, lat: float) -> tuple:
-    mlon = 180 if lon > 180 else (-180 if lon < -180 else lon)
-    mlat = 90 if lat > 90 else (-90 if lat < -90 else lat)
-    mlon = mlon + 360 if mlon < 0 else mlon
-    return mlon, mlat
+BBOX_LONGITUDE_ERROR = ("lon0 and lon1 must use the same longitude convention: both in "
+                        "[-180, 180] or both in [0, 360].")
 
 
-def arr_global_lonlat(lon, lat):
-    # Convert lon and lat to NumPy arrays if they are not already
-    lon = np.array(lon)
-    lat = np.array(lat)
-
-    # Ensure lon and lat are within -180 to 180 and -90 to 90
-    lon = np.clip(lon, -180, 180)
-    lat = np.clip(lat, -90, 90)
-
-    # Convert lon to the 0-360 range
-    lon = np.where(lon < 0, lon + 360, lon)
-
-    return lon, lat
+def check_lonlat(lon, lat):
+    """HTTP 400 unless all are finite and in range: longitude [-180, 360],
+    latitude [-90, 90]. Nothing is clipped."""
+    if not valid_lonlat(lon, lat):
+        raise HTTPException(status_code=400, detail=COORDINATE_ERROR)
 
 
 def tide_to_output(tide, lon, lat, dtime, variables, mode="time", absmax=-1):
@@ -194,12 +183,12 @@ def _query_example(value):
 @app.get("/api/tide", tags=["Tide"], summary="Query tide height and tidal current")
 async def get_tide(
     lon0: float = Query(...,
-                        description="Minimum longitude, range: [-180, 180]",
+                        description="Longitude of a point, or minimum longitude of a bbox, in [-180, 180] or [0, 360] (270 = -90).",
                         json_schema_extra=_query_example(-157.86453)),
     lat0: float = Query(..., description="Minimum latitude, range: [-90, 90]",
                         json_schema_extra=_query_example(21.303333)),
     lon1: Optional[float] = Query(
-        None, description="Maximum longitude for bbox/map queries, range: [-180, 180]"),
+        None, description="Maximum longitude for bbox/map queries, in the same convention as lon0. Use [0, 360] to cross 180, e.g. lon0=170&lon1=190; lon0 and lon1 are otherwise taken as min and max."),
     lat1: Optional[float] = Query(
         None, description="Maximum latitude for bbox/map queries, range: [-90, 90]"),
     start: Optional[str] = Query(
@@ -233,6 +222,7 @@ async def get_tide(
     * Small bbox map: `/api/tide?lon0=-158.2&lon1=-157.6&lat0=21.0&lat1=21.6&start=2023-07-25T00:00:00&sample=5`
     * Units: z tide height is cm; u and v tidal-current components are cm/s.
     * Large maps are capped at MAX_BBOX_CELLS=500000 after applying sample.
+    * Longitudes may be in [-180, 180] or [0, 360]; other or non-finite coordinates return HTTP 400. Output longitudes are the model grid in (-180, 180].
     """
 
     if append is None:
@@ -284,11 +274,12 @@ async def get_tide(
     if mode is None:
         mode = 'list'
 
+    check_lonlat([lon0] if lon1 is None else [lon0, lon1],
+                 [lat0] if lat1 is None else [lat0, lat1])
+
     try:
         if lon1 is None or lat1 is None or (lon0 == lon1 and lat0 == lat1) or (abs(lat1 - lat0) < config.gridSz and abs(lon1 - lon0) < config.gridSz):
             # Only one point, no date range limitation
-            lon0, lat0 = to_global_lonlat(lon0, lat0)
-
             findNear = False
             if 'nearest' in mode:
                 findNear = True
@@ -301,13 +292,6 @@ async def get_tide(
                     tol = 7.5*config.gridSz
             else:
                 tol = 0.5*config.gridSz
-
-            # Handle the edge case for longitude 0
-            # We found nearest 0 point (but > 0) may encounter index error in xarray
-            # The grid in dataset is -4.06e-6 - 0.0333
-            zero_nearest_pt = np.round(0.5*config.gridSz, 3) #0.017
-            if lon0 >= 0 and lon0 < zero_nearest_pt:  # Consider values very close to 0 as 0
-                lon0 = zero_nearest_pt
 
             # v0.3.0 Stage 3: nearest-point selection + per-variable hc via
             # the adapter; the prediction core (get_tide_series) is unchanged.
@@ -338,29 +322,24 @@ async def get_tide(
             if lon1 < lon0:
                 lon0, lon1 = lon1, lon0
 
-            orig_lon0, orig_lon1 = lon0, lon1
-            lon0, lat0 = to_global_lonlat(lon0, lat0)
-            lon1, lat1 = to_global_lonlat(lon1, lat1)
+            if lon0 < 0 and lon1 > 180:
+                raise HTTPException(status_code=400, detail=BBOX_LONGITUDE_ERROR)
 
-            lon_range = abs(orig_lon1 - orig_lon0) #cannot use lon0, lon1 to evaluate range if cross-zero
-            lat_range = abs(lat1 - lat0)
+            # The width is taken from the longitudes as given, before any
+            # wrapping: -180..180 and 0..360 are the full circle.
+            lon_range = lon1 - lon0
+            lat_range = lat1 - lat0
             area_range = lon_range * lat_range
 
             if (lon_range > config.LON_RANGE_LIMIT and lat_range > config.LAT_RANGE_LIMIT) or (area_range > config.AREA_LIMIT):
-                orig_lon1 = orig_lon0 + \
-                    config.LON_RANGE_LIMIT if lon_range > config.LON_RANGE_LIMIT else orig_lon1
-                # print("Greater than range with lon, lat:", lon0, lat0, lon1, lat1, orig_lon0, orig_lon1)
-                lat1 = lat0 + config.LAT_RANGE_LIMIT if lat_range > config.LAT_RANGE_LIMIT else lat1
-                lon1 = orig_lon0 + config.LON_RANGE_LIMIT if lon_range > config.LON_RANGE_LIMIT else orig_lon1
-                orig_lon1 = lon1
-                lon1, lat1 = to_global_lonlat(lon1, lat1)
+                lon1 = min(lon1, lon0 + config.LON_RANGE_LIMIT)
+                lat1 = min(lat1, lat0 + config.LAT_RANGE_LIMIT)
 
             # v0.3.0 Stage 3: the unified planner is the ONLY bbox/map path.
             # It resolves the post-halo/post-sample indices from coordinates
-            # (dateline-wrap aware: lon0 > lon1 after the normalization above
-            # means a cross-zero window), enforces MAX_BBOX_CELLS BEFORE any
-            # materialization, and rejects an empty selection — both as
-            # HTTP 400.
+            # (across the 0/360 seam where needed), enforces MAX_BBOX_CELLS
+            # BEFORE any materialization, and rejects an empty selection —
+            # both as HTTP 400.
             try:
                 dsub, _cells = plan_bbox(
                     config.adapter, lon0, lon1, lat0, lat1, sample,
@@ -667,11 +646,11 @@ async def get_tide_const(
     request: Request,
     lon: Optional[str] = Query(
             None,
-            description="comma-separated longitude values. One of lon/lat and jsonsrc should be specified as longitude/latitude input.",
+            description="comma-separated longitude values, each in [-180, 180] or [0, 360] (270 = -90). One of lon/lat and jsonsrc should be specified as longitude/latitude input.",
             json_schema_extra=_query_example("-157.86453,-70.9137")),
     lat: Optional[str] = Query(
             None,
-            description="comma-separated latitude values. One of lon/lat and jsonsrc should be specified as longitude/latitude input.",
+            description="comma-separated latitude values in [-90, 90]. One of lon/lat and jsonsrc should be specified as longitude/latitude input.",
             json_schema_extra=_query_example("21.303333,41.6212")),
     mode: Optional[str] = Query(
         None,
@@ -701,6 +680,7 @@ async def get_tide_const(
 
     #### Usage
     * `/api/tide/const?lon=-157.86453,-70.9137&lat=21.303333,41.6212&constituent=m2,k1&complex=amp,ph&append=z,u,v&mode=row`
+    * `longitude`/`latitude` are returned as given; `grid_lon`/`grid_lat` are the selected model grid cell, with `grid_lon` in [0, 360].
     """
     if len(request.query_params.getlist("jsonsrc")) > 1:
         return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content=JSONSRC_ERROR)
@@ -726,15 +706,11 @@ async def get_tide_const(
         return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST,
                             content=jsonable_encoder({"Error": "Check your input of lon/lat should be in equal length"}))
 
-    # Replace any loni elements that are > 0 and < zero_nearest_pt with zero_nearest_pt
-    zero_nearest_pt = np.round(0.5*config.gridSz, 3) #0.017            
-    loni = np.where((loni > 0) & (loni < zero_nearest_pt), zero_nearest_pt, loni)
+    check_lonlat(loni, lati)
 
     onlyOnePt = False
     if len(loni) == 1:
         onlyOnePt = True
-
-    mlon, mlat = arr_global_lonlat(loni, lati) #to 0-360
 
     if append is None:
         append = 'z'
@@ -790,7 +766,7 @@ async def get_tide_const(
     # for both single- and multi-point requests (this is NOT a bbox/map
     # query and is never routed through plan_bbox).
     try:
-        dsub = config.adapter.sel_points(mlon, mlat, tol, constituents=cons)
+        dsub = config.adapter.sel_points(loni, lati, tol, constituents=cons)
     except KeyError as exc:
         raise HTTPException(
             status_code=400,

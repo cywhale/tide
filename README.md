@@ -28,6 +28,8 @@
 
 * API v1.1 uses TPXO10-atlas-v2 by default. TPXO9-atlas-v5 is deprecated.
 * TPXO10 reclassifies coastlines at model grid nodes. Some cells that TPXO9 previously served by extrapolation may now return no value.
+* Longitudes may be in [-180, 180] or [0, 360] (270 is the same as -90, and 360 as 0). Coordinates outside these ranges, latitudes beyond ±90, and non-finite values return HTTP 400 instead of being moved to the nearest limit.
+* For a bbox, `lon0` and `lon1` are the minimum and maximum longitude in one convention. To cross 180°, use [0, 360], e.g. `lon0=170&lon1=190`; to cross 0°, use [-180, 180], e.g. `lon0=-10&lon1=10`. Mixing the two (one below 0 and the other above 180) returns HTTP 400.
 * `/api/tide` returns z tide height in cm; u and v tidal-current components are cm/s.
 * Large bbox map requests are capped after applying `sample`; increase `sample` or shrink the bbox if the API returns a cell-count error.
 

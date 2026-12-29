@@ -1,3 +1,12 @@
+#### ver 0.3.5 / API v1.1.0 (not yet deployed) Fix longitude selection around 0 degrees and above 180
+
+    -- Every point query now selects the nearest model grid cell around the circle, in one place (`src/store_adapter.py`). Before, `/api/tide/const` rejected a whole request containing lon=0, `/api/tide` and `/api/tide/forecast` used the cell at 0.033 for lon=0 to 0.0167, and longitudes above 180 silently returned the values at 180.
+    -- Longitudes may be given in [-180, 180] or [0, 360] on all endpoints, including the forecast. Out-of-range or non-finite coordinates return HTTP 400; before, `/api/tide` and `/api/tide/const` moved them to the nearest limit.
+    -- `/api/tide/const` returns `longitude` exactly as given; 0 < lon < 0.017 used to come back as 0.017.
+    -- Bbox queries include the grid column next to 0 when they start there, accept 0-360 longitudes, return the full circle for -180..180 (before: one column), and reject one longitude below 0 with the other above 180. With `sample` > 1, a bbox starting at 0 to 0.0167 therefore starts one column further west.
+    -- Requests outside these cases return the same values as v0.3.4.
+    -- Operators: `conf/replace_runtime_files.sh` now also replaces `src/store_adapter.py` and `src/tide_forecast.py`, imported modules first, and restores in reverse order.
+
 #### ver 0.3.4 / API v1.1.0 (production deployed 2026-12-28) Remove remote URL input from /api/tide/const jsonsrc
 
     -- Security: `/api/tide/const` no longer fetches remote URLs supplied through `jsonsrc`. Download the JSON yourself and pass its content inline, or use lon/lat.
