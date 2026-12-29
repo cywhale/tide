@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 import src.config as config
 from src.model_utils import get_tide_series, get_tide_time
+from src.store_adapter import COORDINATE_ERROR, valid_lonlat
 
 REFERENCE_TEXT = "TPXO9_atlas_v5 relative to MSL (NTDE 1983–2001)"
 # v0.3.0 Stage 3: the reference reflects the ACTIVE store schema (rollback
@@ -71,11 +72,15 @@ class TideForecastResponse(BaseModel):
     "/api/tide/forecast",
     response_model=TideForecastResponse,
     summary="Daily tide extremes (high tide/low tide) plus sun/moon phases/events",
+    responses={400: {   # documentation only
+        "description": "Invalid coordinates, `date`, or `tz`, or a point outside the tide grid coverage.",
+        "content": {"application/json": {"example": {"detail": COORDINATE_ERROR}}},
+    }},
 )
 def tide_forecast(
     lon: float = Query(
         ...,
-        description="Longitude in degrees [-180, 180]",
+        description="Longitude in degrees, in [-180, 180] or [0, 360].",
         json_schema_extra={"example": 123.442},
     ),
     lat: float = Query(
@@ -100,7 +105,8 @@ def tide_forecast(
     Sun/moon data courtesy of the U.S. Navy Astronomical Applications Dept. (USNO API: https://aa.usno.navy.mil/data/api).
 
     #### Usage
-    * e.g. `/api/tide/forecast?lon=123.442&lat=25.086&date=2025-01-11&tz=+08:00`
+    * e.g. `/api/tide/forecast?lon=123.442&lat=25.086&date=2025-01-11&tz=%2B08:00`
+    * Equivalent longitudes, such as 270 and -90, give the same forecast; `meta.lon` is the longitude as given.
     """
     _validate_coordinates(lon, lat)
     tzinfo, tz_label, tz_request = _parse_timezone(tz)
@@ -117,8 +123,7 @@ def tide_forecast(
     calc_end = end_utc + timedelta(hours=1)
     tide_time, tide_datetimes = get_tide_time(calc_start, calc_end)
 
-    mlon = _wrap_longitude(lon)
-    z_amp, z_ph = _select_point_constants(mlon, lat)
+    z_amp, z_ph = _select_point_constants(lon, lat)
     tide_series = get_tide_series(
         z_amp,
         z_ph,
@@ -131,7 +136,7 @@ def tide_forecast(
     tide_events = _build_tide_events(tide_datetimes, tide_series, local_day, tzinfo)
 
     usno_payload, usno_status = _fetch_usno_oneday(
-        local_day.isoformat(), lat, lon, tz_request
+        local_day.isoformat(), lat, _signed_longitude(lon), tz_request
     )
     moon_events: Optional[List[AstroEvent]] = None
     sun_events: Optional[List[AstroEvent]] = None
@@ -168,14 +173,14 @@ def tide_forecast(
 
 
 def _validate_coordinates(lon: float, lat: float) -> None:
-    if lon < -180.0 or lon > 180.0:
-        raise HTTPException(
-            status_code=400, detail="lon must be between -180 and 180 degrees"
-        )
-    if lat < -90.0 or lat > 90.0:
-        raise HTTPException(
-            status_code=400, detail="lat must be between -90 and 90 degrees"
-        )
+    if not valid_lonlat(lon, lat):
+        raise HTTPException(status_code=400, detail=COORDINATE_ERROR)
+
+
+def _signed_longitude(lon: float) -> float:
+    """The same meridian in [-180, 180], the range USNO takes; rounding to
+    1e-9 degree makes 359.99 the same request as -0.01."""
+    return round(lon - 360.0, 9) if lon > 180.0 else lon
 
 
 def _parse_timezone(
@@ -231,17 +236,6 @@ def _resolve_local_day(date_str: Optional[str], tzinfo: timezone) -> date_cls:
     return parsed.date()
 
 
-def _wrap_longitude(lon: float) -> float:
-    mlon = lon + 360.0 if lon < 0 else lon
-    grid_sz = config.gridSz
-    if grid_sz is None:
-        raise HTTPException(status_code=500, detail="Grid resolution not available")
-    zero_nearest = round(0.5 * grid_sz, 3)
-    if 0 <= mlon < zero_nearest:
-        mlon = zero_nearest
-    return mlon
-
-
 def _select_point_constants(lon: float, lat: float) -> Tuple[np.ndarray, np.ndarray]:
     # v0.3.0 Stage 3 (D9): the forecast point path goes through the same
     # store adapter as /api/tide — schema-agnostic z amplitude/phase.
@@ -252,7 +246,7 @@ def _select_point_constants(lon: float, lat: float) -> Tuple[np.ndarray, np.ndar
         )
     tol = 0.5 * config.gridSz
     try:
-        dsub = config.adapter.sel_point(lon, lat, tol)
+        dsub = config.adapter.sel_point(lon, lat, tol, default_tol=True)
     except Exception as exc:
         raise HTTPException(
             status_code=400,
@@ -339,6 +333,11 @@ def _refine_extremum(
     return refined_time, refined_value
 
 
+def _decimal(value: float) -> str:
+    """str(value) without an exponent or negative zero (0.00001, not 1e-05)."""
+    return np.format_float_positional(value + 0.0, trim="0")
+
+
 def _fetch_usno_oneday(
     date_str: str, lat: float, lon: float, tz_param: str
 ) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -349,7 +348,7 @@ def _fetch_usno_oneday(
         if cached and (now - cached[0]) < USNO_CACHE_TTL_SECONDS:
             return cached[1], ""
 
-    params = {"date": date_str, "coords": f"{lat},{lon}", "tz": tz_param}
+    params = {"date": date_str, "coords": f"{_decimal(lat)},{_decimal(lon)}", "tz": tz_param}
     try:
         response = requests.get(USNO_ENDPOINT, params=params, timeout=12)
         response.raise_for_status()

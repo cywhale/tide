@@ -31,9 +31,14 @@ Binding contracts:
     legacy contract holds; anything else aborts.
   * LAZY: selection happens before materialization — selection on the
     lazy dataset, `.values` only on the selected subset.
+  * CIRCULAR LONGITUDE (v0.3.5): every selection takes longitudes in
+    [-180, 180] or [0, 360] and treats the store longitudes as a ring, so
+    the first and last nodes are neighbours. Nothing is assumed about where
+    the ring starts; a regional store still rejects points it does not cover.
 """
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
@@ -51,6 +56,12 @@ DEFAULT_ZARR_RELPATH = "data/tpxo10.zarr"
 Z_SCALE = 1e-3        # tpxo10 z_Re/z_Im (mm) -> m
 UV_SCALE = 100.0      # tpxo10 uz/vz (m/s)    -> cm/s
 FLAG_INVALID = 2
+
+# Accepted input domain: [-180, 180] and [0, 360] longitudes.
+LON_MIN, LON_MAX = -180.0, 360.0
+LAT_MIN, LAT_MAX = -90.0, 90.0
+COORDINATE_ERROR = ("Invalid coordinates: longitude must be within [-180, 360] "
+                    "and latitude within [-90, 90] degrees.")
 
 # binding open params the caller may NEVER override (F2 / G2 raw-read + D5)
 _RESERVED_OPEN_KWARGS = {"mask_and_scale", "chunks", "decode_times"}
@@ -84,6 +95,36 @@ LEGACY_MONOTONE_COORDS = ("lon", "lat")
 # kept for back-compat references
 LEGACY_REQUIRED_VARS = list(LEGACY_VAR_SPEC)
 TPXO10_REQUIRED_VARS = list(TPXO10_VAR_SPEC)
+
+
+def valid_lonlat(lon, lat) -> bool:
+    """True if every longitude is in [-180, 360] and every latitude in
+    [-90, 90] degrees. NaN and infinities are not."""
+    lon, lat = np.asarray(lon, dtype=float), np.asarray(lat, dtype=float)
+    return bool(np.all((lon >= LON_MIN) & (lon <= LON_MAX))
+                and np.all((lat >= LAT_MIN) & (lat <= LAT_MAX)))
+
+
+def bbox_arc(lon0: float, lon1: float) -> tuple[float, float]:
+    """The longitudes a bbox request means, as (west, east): eastward from
+    `west`, `east - west` degrees wide (0 to 360). `east` may exceed 360 when
+    the arc crosses the seam. The only place that decides the direction.
+
+    In order, `lon0 < lon1` is taken as it is, however wide. Reversed, the
+    ends are sorted if they are at most 180 degrees apart, and otherwise the
+    arc runs eastward from `lon0` across 0 or 180; a reversed pair never means
+    more than 180 degrees. Takes values accepted by `valid_lonlat`; raises
+    ValueError for mixed conventions and for a reversed full circle."""
+    if min(lon0, lon1) < 0 and max(lon0, lon1) > 180:
+        raise ValueError("lon0 and lon1 must use the same longitude convention: both in "
+                         "[-180, 180] or both in [0, 360].")
+    if (lon0, lon1) in ((360, 0), (180, -180)):
+        raise ValueError("For the full circle use lon0=0&lon1=360 or lon0=-180&lon1=180.")
+    if lon0 <= lon1:
+        return lon0, lon1
+    if lon0 - lon1 <= 180 + 1e-9:       # 256.1 - 76.1 is 180.00000000000003
+        return lon1, lon0
+    return lon0, lon1 + 360
 
 
 class StoreSchemaError(RuntimeError):
@@ -210,6 +251,11 @@ class StoreAdapter:
     def __init__(self, ds: xr.Dataset):
         self.ds = ds
         self.constituents = [str(c) for c in ds["constituents"].values]
+        # Longitude ring: the distinct meridians, eastward from the first
+        # node (a last node 360 degrees east of the first repeats it).
+        lon = np.asarray(self.lon, dtype=float)
+        self._ring = lon[lon < lon[0] + 360.0 - 1e-6]
+        self._seam_gap = self._ring[0] + 360.0 - self._ring[-1]
 
     @property
     def lon(self) -> np.ndarray:
@@ -224,48 +270,113 @@ class StoreAdapter:
             return ds
         return ds.sel(constituents=list(constituents))
 
-    # -- selection (lazy; no .values here) ---------------------------------
+    # -- selection (lazy; no data .values here) ----------------------------
+    def _half_cell(self, tol: float) -> float:
+        """A default `tol` of half a nominal cell, widened to half the seam
+        cell. The 0/360 cell of the TPXO grids is 4e-6 degree wider than the
+        rest, so half a nominal cell would leave a gap at its middle. A seam
+        more than 1% wider is a coverage limit instead, and a `tol` that does
+        not cover the other cells is returned as it is."""
+        step = np.diff(self._ring).max(initial=0.0)
+        if self._seam_gap <= 1.01 * step and tol >= step / 2 - 1e-9:
+            return max(tol, self._seam_gap / 2)
+        return tol
+
+    def nearest_lon(self, lons, tol: float, default_tol: bool = False) -> np.ndarray:
+        """Index of the store longitude nearest to each of `lons` (degrees,
+        [-180, 360]) by circular distance, or -1 beyond `tol`. A tie goes
+        east, as in pandas. O(n log N), without a distance matrix.
+
+        `default_tol=True` says that `tol` is the default half cell, not a
+        limit the user gave: only then is the whole seam cell covered."""
+        ring = self._ring
+        lons = np.asarray(lons, dtype=float)
+        x = np.mod(lons, 360.0)
+        x = np.where(x < ring[0], x + 360.0, x)
+        x = np.where(x >= ring[0] + 360.0, x - 360.0, x)
+        west = np.clip(np.searchsorted(ring, x, side="right") - 1, 0, None)
+        east = (west + 1) % len(ring)
+        d_west = x - ring[west]
+        d_east = ring[east] + np.where(east == 0, 360.0, 0.0) - x
+        ok = (np.minimum(d_west, d_east) <= (self._half_cell(tol) if default_tol else tol)) \
+            & (lons >= LON_MIN) & (lons <= LON_MAX)
+        return np.where(ok, np.where(d_west < d_east, west, east), -1)
+
+    def nearest_lat(self, lats, tol: float) -> np.ndarray:
+        """Index of the store latitude nearest to each of `lats`, or -1
+        beyond `tol`. Latitude does not wrap."""
+        return self.ds.indexes[self.lat_name].get_indexer(
+            np.asarray(lats, dtype=float),
+            method="nearest", tolerance=tol)
+
+    def _nearest_nodes(self, lons, lats, tol: float, default_tol: bool):
+        lon_idx = self.nearest_lon(lons, tol, default_tol)
+        lat_idx = self.nearest_lat(lats, tol)
+        if np.any(lon_idx < 0) or np.any(lat_idx < 0):
+            raise KeyError("not all points are within tolerance of the grid")
+        return lon_idx, lat_idx
+
     def sel_point(self, lon: float, lat: float, tol: float,
-                  constituents: Optional[Iterable] = None) -> xr.Dataset:
+                  constituents: Optional[Iterable] = None,
+                  default_tol: bool = False) -> xr.Dataset:
+        """Nearest node to one point; KeyError beyond `tol` (see
+        `nearest_lon` for `default_tol`)."""
+        lon_idx, lat_idx = self._nearest_nodes([lon], [lat], tol, default_tol)
         ds = self.select_constituents(self.ds, constituents)
-        return ds.sel({self.lon_name: lon, self.lat_name: lat},
-                      method="nearest", tolerance=tol)
+        return ds.isel({self.lon_name: int(lon_idx[0]), self.lat_name: int(lat_idx[0])})
 
     def sel_points(self, lons: Sequence[float], lats: Sequence[float],
-                   tol: float, constituents: Optional[Iterable] = None
-                   ) -> xr.Dataset:
+                   tol: float, constituents: Optional[Iterable] = None,
+                   default_tol: bool = False) -> xr.Dataset:
         """Vectorized point-paired (NOT Cartesian) nearest selection over a
         `points` dimension — the /api/tide/const access pattern (F3).
         Preserves point order; duplicate coordinates yield duplicate rows;
-        any point beyond `tol` raises KeyError (xarray, == legacy)."""
+        any point beyond `tol` raises KeyError (see `nearest_lon` for
+        `default_tol`)."""
+        lon_idx, lat_idx = self._nearest_nodes(lons, lats, tol, default_tol)
         ds = self.select_constituents(self.ds, constituents)
-        lon_idx = xr.DataArray(np.asarray(lons, dtype=float), dims="points")
-        lat_idx = xr.DataArray(np.asarray(lats, dtype=float), dims="points")
-        return ds.sel({self.lon_name: lon_idx, self.lat_name: lat_idx},
-                      method="nearest", tolerance=tol)
+        return ds.isel({self.lon_name: xr.DataArray(lon_idx, dims="points"),
+                        self.lat_name: xr.DataArray(lat_idx, dims="points")})
+
+    def _unrolled(self, x: float, side: str) -> int:
+        """searchsorted on the ring repeated every 360 degrees: node i of
+        turn k has position i + k * len(ring)."""
+        turn = math.floor((x - self._ring[0]) / 360.0)
+        i = np.searchsorted(self._ring, x - 360.0 * turn, side=side)
+        return int(i) + turn * len(self._ring)
+
+    def _end_halo(self, x: float, halo: float) -> float:
+        in_seam_cell = (x - self._ring[0]) % 360.0 > self._ring[-1] - self._ring[0]
+        return self._half_cell(halo) if in_seam_cell else halo
 
     def bbox_indices(self, lon0: float, lon1: float, lat0: float, lat1: float,
                      sample: int = 1, halo: float = 0.0):
         """Resolve the post-halo, post-`sample` INTEGER index arrays
         (lat_idx, lon_idx) for a bbox from the COORDINATE arrays only — no
         data is touched, so the planner can count + cap before any
-        selection. Inclusive bounds match xarray label slicing
-        (searchsorted left/right). A dateline wrap (`lon0 > lon1`) yields a
-        concatenated lon index [lon0..end] ++ [0..lon1] BEFORE the stride,
-        so stride-across-seam matches the legacy concat-then-isel exactly
-        (round 22 F1/F5)."""
+        selection. Bounds are inclusive.
+
+        The longitudes are the arc from `lon0` EASTWARD to `lon1`, `lon1 -
+        lon0` degrees wide as given (so -180..180 is the full circle), or 360
+        more when `lon0 > lon1`. Indices follow the arc from west to east
+        across the 0/360 seam, each node at most once, and the stride is
+        applied after that (round 22 F1/F5).
+
+        A halo of half a cell reaches the node nearest to either end. In the
+        slightly wider seam cell that takes `_half_cell(halo)`, for an end
+        that lies in it and for no other."""
         lat = self.lat
-        lon = self.lon
         jlo = int(np.searchsorted(lat, lat0 - halo, side="left"))
         jhi = int(np.searchsorted(lat, lat1 + halo, side="right"))
         lat_idx = np.arange(jlo, jhi)[::sample]
-        ilo = int(np.searchsorted(lon, lon0 - halo, side="left"))
-        ihi = int(np.searchsorted(lon, lon1 + halo, side="right"))
-        if lon0 <= lon1:
-            lon_full = np.arange(ilo, ihi)
-        else:  # wrap the 0/360 seam: [lon0..end] then [0..lon1]
-            lon_full = np.concatenate([np.arange(ilo, len(lon)),
-                                       np.arange(0, ihi)])
+
+        n = len(self._ring)
+        width = lon1 - lon0 if lon0 <= lon1 else lon1 - lon0 + 360.0
+        west, east = lon0 % 360.0, lon1 % 360.0
+        turns = round((west + width - east) / 360.0)
+        ilo = self._unrolled(west - self._end_halo(west, halo), "left")
+        ihi = self._unrolled(east + self._end_halo(east, halo), "right") + turns * n
+        lon_full = np.arange(ilo, min(ihi, ilo + n)) % n
         return lat_idx, lon_full[::sample]
 
     def isel_grid(self, lat_idx, lon_idx,
@@ -280,9 +391,8 @@ class StoreAdapter:
     def sel_bbox(self, lon0: float, lon1: float, lat0: float, lat1: float,
                  constituents: Optional[Iterable] = None, halo: float = 0.0
                  ) -> xr.Dataset:
-        """Dateline-aware bbox selection (sample=1) via index isel — lazy,
-        no eager concat (round 22). Coordinate order identical to the
-        legacy two-slice/concat."""
+        """Seam-aware bbox selection (sample=1) via index isel — lazy, no
+        eager concat (round 22). See `bbox_indices` for the bounds."""
         lat_idx, lon_idx = self.bbox_indices(lon0, lon1, lat0, lat1,
                                              sample=1, halo=halo)
         return self.isel_grid(lat_idx, lon_idx, constituents)

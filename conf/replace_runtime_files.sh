@@ -4,12 +4,20 @@
 #
 #   replace_runtime_files.sh deploy  --rel DIR --src CHECKOUT --commit SHA --work NEW_DIR
 #   replace_runtime_files.sh restore --rel DIR --work DEPLOY_WORK_DIR
+#   replace_runtime_files.sh verify-backup --work DEPLOY_WORK_DIR
+#   replace_runtime_files.sh manifest     (prints the replaced paths, in order)
+#
+# Since v0.3.5 this runs with tide stopped, through conf/tide_stop_first.sh:
+# with several modules in the manifest, a running --reload worker can hold an
+# old module and import a new one that needs its new version.
 #
 # deploy: SRC must be a checkout at COMMIT. The expected hash of each file is
 #   its blob at that commit. WORK must not exist yet (earlier backups are never
 #   overwritten) and must be on the release filesystem.
 # restore: puts back the backups recorded in WORK/backup.sha256, which must
 #   list exactly the manifest paths (see load_backup_record).
+# verify-backup: checks that record and every backup against it, as restore
+#   does, and writes nothing.
 #
 # Each file is staged inside WORK and verified against its expected SHA-256.
 # All files are staged and verified, and then every staged copy is verified
@@ -20,14 +28,19 @@
 # transaction: a failure after the first rename leaves the files renamed so
 # far in place, and the error names the restore command to run before
 # anything else. Any failure exits non-zero.
+#
+# A file is deployed after the modules it imports, and restore runs in the
+# reverse order. This limits what an interrupted run leaves; it does not make
+# replacing files under a running worker safe.
 set -euo pipefail
 # bash >= 4.4: keep errexit inside $(...); critical steps also check explicitly.
 shopt -s inherit_errexit 2>/dev/null || true
 
-MANIFEST=(conf/start_app.sh tide_app.py src/dask_client_manager.py)
+# Imported modules first, tide_app.py last (see above).
+MANIFEST=(conf/start_app.sh src/dask_client_manager.py src/store_adapter.py src/tide_forecast.py tide_app.py)
 
 die() { echo "ERROR: $*" >&2; exit 1; }
-usage() { sed -n '2,22p' "$0" >&2; exit 2; }
+usage() { sed -n '2,34p' "$0" >&2; exit 2; }
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
@@ -82,6 +95,21 @@ load_backup_record() {
   done < "$1"
   for i in "${!MANIFEST[@]}"; do
     [ -n "${BACKUP_HASH[$i]}" ] || die "backup record is missing ${MANIFEST[$i]}"
+  done
+}
+
+# verify_backup: WORK holds a complete record and a matching copy of every
+# manifest file. Reads only; fills BACKUP_HASH.
+verify_backup() {
+  local i f
+  [ -f "$WORK/backup.sha256" ] || die "no backup record in $WORK"
+  [ -r "$WORK/backup.sha256" ] || die "cannot read the backup record in $WORK"
+  load_backup_record "$WORK/backup.sha256"
+  for i in "${!MANIFEST[@]}"; do
+    f=${MANIFEST[$i]}
+    [ -f "$WORK/backup/$f" ] && [ -r "$WORK/backup/$f" ] || die "missing or unreadable backup: $f"
+    [ "$(sha256_file "$WORK/backup/$f")" = "${BACKUP_HASH[$i]}" ] \
+      || die "hash mismatch for the backup of $f: it does not match its record"
   done
 }
 
@@ -179,13 +207,12 @@ cmd_deploy() {
 cmd_restore() {
   local sdir h f i s entry staged_list
   [ -n "$REL" ] && [ -n "$WORK" ] || usage
-  [ -f "$WORK/backup.sha256" ] || die "no backup record in $WORK"
-  load_backup_record "$WORK/backup.sha256"
+  verify_backup
   sdir=$(mktemp -d "$WORK/restore-staging.XXXXXX")
   same_fs "$sdir" "$REL/src" "$REL/conf"
 
   staged_list=()
-  for i in "${!MANIFEST[@]}"; do
+  for ((i = ${#MANIFEST[@]} - 1; i >= 0; i--)); do    # reverse order
     f=${MANIFEST[$i]}
     h=${BACKUP_HASH[$i]}
     s=$(stage "$WORK/backup/$f" "$h" "$REL/$f" "$sdir")
@@ -200,6 +227,12 @@ cmd_restore() {
   done
   rmdir "$sdir"
   echo "OK restore: manifest files match the backups in $WORK/backup"
+}
+
+cmd_verify_backup() {
+  [ -n "$WORK" ] || usage
+  verify_backup
+  echo "OK verify-backup: $WORK/backup matches its record"
 }
 
 [ $# -ge 1 ] || usage
@@ -219,5 +252,7 @@ done
 case "$MODE" in
   deploy) cmd_deploy ;;
   restore) cmd_restore ;;
+  verify-backup) cmd_verify_backup ;;
+  manifest) printf '%s\n' "${MANIFEST[@]}" ;;
   *) usage ;;
 esac

@@ -52,9 +52,10 @@ plus a hot patch of two Tide files). API version: v1.1.0.
 - Runtime store: `data/tpxo10.zarr` (TPXO10-atlas-v2).
 - Rollback store: `/home/odbadmin/python/tide/data/tpxo9.zarr`
   (TPXO9-atlas-v5), served by the current runtime (see "Rollback").
-- Shared Dask: `tls://127.0.0.1:8786`. Tide no longer connects; its old
-  `tide-client` credentials remain on the host and were not retired by this
-  deployment.
+- Shared Dask: the scheduler and worker were retired on 2026-12-28. Neither
+  Tide nor MHW uses a Dask client, and Tide deployments do not depend on Dask.
+  `/home/odbadmin/python/conf/DASK_TLS_RUNBOOK.md` on the host is kept as
+  history and for a possible later restoration.
 
 The legacy `~/python/tide` checkout (pre-v0.3.0 code) is kept unchanged
 because it holds the TPXO9 store. Its code is not a standard rollback path
@@ -411,6 +412,180 @@ matched the commit. No service was stopped, started, or restarted, and no
 
   See "MHW facts for the maintenance" and "MHW restart and post-restart
   smoke".
+
+## v0.3.5 rollout: longitude selection (prepared, not deployed)
+
+v0.3.5 changes how longitudes select grid cells (see `change_log.md`); the
+API version stays v1.1.0. Three runtime files change: `src/store_adapter.py`,
+`src/tide_forecast.py`, and `tide_app.py`. No store, dependency, or
+configuration changes. Every step needs the owner's authorization for this
+rollout.
+
+**Stop first.** Unlike earlier rollouts, `tide` is stopped while its files are
+replaced; it is down for about a minute. With `--reload`, a worker that
+already holds the v0.3.4 `src.store_adapter` can import the new
+`src.tide_forecast`, which needs a name the old module lacks, and fail. No
+file order prevents that. `conf/tide_stop_first.sh` runs the whole sequence
+and is the only way to deploy or recover v0.3.5. It stops and starts the PM2
+app `tide` and no other, through `conf/pm2_app_lifecycle.sh`. Do not use
+`pm2_restart_check.sh` here: PM2 5.4.2 need not raise the restart count of a
+stopped app that starts.
+
+**Recovery target.** v0.3.4, with the `jsonsrc` fix. The script compares the
+release and this rollout's backups with that commit before it writes, and
+refuses an older base. Never use the `WORK` of the v0.3.4 rollout: its backups
+are v0.3.3, which fetches remote URLs.
+
+### v0.3.5 setup and checks
+
+Check out the merge commit detached at `$SRC` on VM24, from a git bundle as
+in earlier rollouts. Run everything in one bash shell.
+
+```bash
+SHA=${SHA:?set SHA to the full merge commit of the v0.3.5 PR}
+OLD_SHA=680ec33942928dc383dba2a05c2b5866dd323e66    # v0.3.4
+HOST=eco.odb.ntu.edu.tw
+REL=/home/odbadmin/python/tide_tpxo10_atlas_v2
+SRC=/home/odbadmin/tmp/tide-v035-$SHA
+
+# source_is COMMIT: SRC is a clean checkout of it. A failing git is not "clean".
+source_is() {
+  local head changes
+  head=$(git -C "$SRC" rev-parse HEAD) && [ "$head" = "$1" ] \
+    && changes=$(git -C "$SRC" status --porcelain) && [ -z "$changes" ] \
+    && echo "OK source $1"
+}
+
+# tide_release deploy|recover: see the header of conf/tide_stop_first.sh.
+tide_release() {
+  "$SRC/conf/tide_stop_first.sh" "$1" --rel "$REL" --src "$SRC" \
+    --commit "$SHA" --base "$OLD_SHA" --work "$WORK"
+}
+
+# seam_checks PORT: v0.3.5 answers on PORT, over verified HTTPS, and jsonsrc
+# still takes inline JSON only. Sends no URL in jsonsrc.
+seam_checks() (
+  port=$1
+  fail() { echo "FAIL seam_checks $port: $*" >&2; exit 1; }
+  expect() {   # expect STATUS TEXT PATH [curl query arguments]
+    local status=$1 text=$2 path=$3 reply
+    shift 3
+    reply=$(curl -sS --max-time 60 --resolve "$HOST:$port:127.0.0.1" -G "$@" \
+              -w '\nHTTP %{http_code}' "https://$HOST:$port$path") || fail "curl: $path $*"
+    [ "${reply##*$'\n'}" = "HTTP $status" ] || fail "$path $*: ${reply##*$'\n'}, expected $status"
+    case "$reply" in *"$text"*) ;; *) fail "$path $*: no $text" ;; esac
+  }
+  const=(/api/tide/const -d constituent=m2 -d mode=object)
+  last=359.999995931178
+  grid="\"longitude\":[0.0,360.0,-0.01,359.99],\"latitude\":[-30.0,-30.0,-30.0,-30.0],\"grid_lon\":[$last,$last,$last,$last]"
+  expect 200 "$grid" "${const[@]}" -d lon=0,360,-0.01,359.99 -d lat=-30,-30,-30,-30
+  expect 200 "$grid" "${const[@]}" --data-urlencode \
+    'jsonsrc={"longitude":[0,360,-0.01,359.99],"latitude":[-30,-30,-30,-30]}'
+  expect 200 '"longitude":[-90.0000' /api/tide -d lon0=270 -d lat0=-30 -d start=2023-07-25
+  expect 400 'Invalid coordinates' "${const[@]}" -d lon=360.5 -d lat=-30
+  bbox=(/api/tide -d lat0=-30 -d lat1=-29.9 -d sample=5 -d mode=truncate -d start=2023-07-25)
+  expect 200 '"longitude":[179.8,' "${bbox[@]}" -d lon0=179.8 -d lon1=-179.8
+  expect 200 '"longitude":[-0.2,' "${bbox[@]}" -d lon0=359.8 -d lon1=0.2
+  expect 400 'full circle' "${bbox[@]}" -d lon0=360 -d lon1=0
+  expect 400 '{"Error":"Invalid jsonsrc. Expected inline JSON with longitude and latitude arrays."}' \
+    /api/tide/const -d jsonsrc=null
+  echo "OK seam_checks: port $port serves v0.3.5"
+)
+
+source_is "$SHA"
+```
+
+The `OK source` line must appear. Then, before production:
+
+1. Take a fresh read-only baseline as in the v0.3.4 rollout: PM2 daemon, PIDs
+   and restart counts of all apps, the 15 runtime-file hashes, port 8041
+   free, certificate expiry.
+2. Confirm that the running PM2 daemon is 5.4.2:
+   `ps -o args= -p "$(cat /home/odbadmin/.pm2/pm2.pid)"` prints
+   `PM2 v5.4.2: God Daemon (/home/odbadmin/.pm2)`. With any other version, stop:
+   establish first whether that version runs `pre_stop`, which would kill every
+   process that mentions `tide_app`. Do not change the production
+   `conf/ecosystem.config.js`.
+3. Rehearse `conf/tide_stop_first.sh deploy` and `recover` on PM2 5.4.2 with an
+   isolated `PM2_HOME` and dummy apps without `pre_stop`, in their own release
+   directory and on their own port. The script reads the process table of the
+   whole host and refuses while it shows production's `tide_app` processes, so
+   the rehearsal needs a view without them, such as the `ps` stand-in of
+   `tests/test_tide_stop_first.py`. Never use that stand-in for the deployment.
+4. Run the complete suite with VM24 py311 in `$SRC`, with both store
+   symlinks, so that the real-store tests run. Install nothing.
+5. Start the canary on 8041 with the v0.3.4 canary block's Gunicorn command,
+   `--chdir "$SRC"`, and `TIDE_ZARR_PATH=$REL/data/tpxo10.zarr`; no PM2 and no
+   `--reload`. Queries away from the seam must equal production:
+
+```bash
+SMOKE=/home/odbadmin/tmp/tide-v035-$SHA-smoke
+CONST='api/tide/const?lon=122.36,-70.9137&lat=25.02,41.6212&append=z,u,v&mode=row'
+BBOX='api/tide?lon0=-158.2&lon1=-157.6&lat0=21.0&lat1=21.6&start=2023-07-25&sample=1'
+"$SRC/conf/https_smoke.sh" --host "$HOST" --mode same --prod-port 443 --out-root "$SMOKE" \
+  && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode same --prod-port 443 \
+       --out-root "$SMOKE" --query "$CONST" \
+  && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode same --prod-port 443 \
+       --out-root "$SMOKE" --query "$BBOX" \
+  && seam_checks 8041
+```
+
+Stop the canary and confirm that its PID and the 8041 listener are gone.
+
+### v0.3.5 deploy
+
+```bash
+WORK=/home/odbadmin/tmp/tide-v035-deploy-$(date +%Y%m%dT%H%M%S)
+source_is "$SHA" && tide_release deploy \
+  && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode prod --prod-port 443 \
+       --out-root "/home/odbadmin/tmp/tide-v035-$SHA-smoke" \
+  && seam_checks 443
+```
+
+Before it stops `tide`, the script checks that all 15 runtime files are
+v0.3.4, that the PM2 daemon and `tide` are healthy, and that the canary and
+every other process that mentions `tide_app` are gone. That includes an editor
+with `tide_app.py` open and a calling shell with the word in its command line,
+as the entry's `pre_stop` would match them. It replaces the five files only when no
+old worker is left and port 8040 is free, checks all 15 files again, starts
+`tide`, and checks the py311 Gunicorn, two workers, the listener, and that no
+other PM2 app changed.
+
+The deployment is complete only if the chain ends with `OK seam_checks`,
+`tide` has no new error in its log, and the baseline of the other services
+(PIDs, restart counts, HTTPS) is unchanged.
+
+### v0.3.5 recovery
+
+If the script refused before the stop, nothing has changed and `tide` still
+runs v0.3.4: fix the cause. After any later failure, a failed smoke check
+included, run this in the same shell with the `WORK` of this attempt:
+
+```bash
+tide_release recover \
+  && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode prod --prod-port 443 \
+       --out-root "/home/odbadmin/tmp/tide-v035-$SHA-smoke"
+```
+
+| State found | What `recover` does |
+|---|---|
+| all files v0.3.4, `tide` stopped | starts it |
+| some or all of the five files new, backups verified | stops `tide` if needed, restores, checks all files, starts it |
+| all files v0.3.4, `tide` online | nothing |
+| an unknown file, unverified backups, or an unhealthy PM2 daemon | refuses, changes nothing |
+| `tide` not stopped and another process mentions `tide_app` | refuses, changes nothing; end that process and run it again |
+
+Backups are verified before the stop: `backup.sha256` lists exactly the five
+files, every copy matches it, and every copy is v0.3.4. Once `tide` is
+stopped, only a leftover `tide_app:app` process blocks the start.
+
+It never writes a file while `tide` runs. If it refuses for any other reason,
+or fails, stop and report to the owner: run no `pm2` command and copy no file
+by hand, even if an error of an inner script names a `restore` command.
+
+Once v0.3.5 is live, "v0.3.4 recovery"
+below no longer applies as written: its contained version would replace only
+three of the five files. Closing `jsonsrc` again would need its own change.
 
 ## v0.3.4 rollout: jsonsrc without remote URLs (deployed 2026-12-28)
 

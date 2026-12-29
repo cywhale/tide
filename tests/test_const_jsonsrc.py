@@ -229,10 +229,11 @@ def test_inline_equals_lonlat_for_other_options(api, params):
     assert _both(api, [120.0, 120.1], [10.0, 10.1], **params).status_code == 200
 
 
-def test_out_of_range_and_uncovered_points_keep_the_existing_error(api):
-    for lon, lat in (([500.0], [10.0]), ([1e300], [10.0]), ([60.0], [10.0])):
+def test_out_of_range_and_uncovered_points_are_rejected(api):
+    for lon, lat, message in (([500.0], [10.0], SA.COORDINATE_ERROR), ([1e300], [10.0], SA.COORDINATE_ERROR),
+                              ([60.0], [10.0], "outside the tide grid")):
         response = _both(api, lon, lat)
-        assert response.status_code == 400 and "outside the tide grid" in response.json()["detail"]
+        assert response.status_code == 400 and message in response.json()["detail"]
 
 
 def test_valid_jsonsrc_wins_over_lonlat_and_ignores_other_keys(api):

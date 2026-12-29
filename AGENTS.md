@@ -71,6 +71,13 @@ through hardcoded `xr.open_zarr(...)`. Bbox/map queries must go through
 `plan_bbox()` so `MAX_BBOX_CELLS=500_000` (env
 `TIDE_MAX_BBOX_CELLS`) is enforced before materialization. TPXO10 invalid
 cells (`flag==2`) must propagate as missing/null, never as fabricated zero.
+Pass longitudes to the adapter as the user gave them, in [-180, 180] or
+[0, 360]: `sel_point`, `sel_points`, and `bbox_indices` treat the store
+longitudes as a circle. No node is at 0 or 360 in the TPXO stores (the nearest
+is 359.999996), so never clip, wrap, or nudge a longitude in a handler, and
+reject bad input with `valid_lonlat()`. Only `bbox_arc()` decides which way
+round a bbox goes; call it before anything that uses the width. Pass
+`default_tol=True` only for the default tolerance, never for a user's `tol`.
 TPXO10 store reads use the direct adapter path (`chunks=None`). The Tide API
 does not create a Dask client or submit Dask tasks. Dask remains available in
 the separate `dask-tools` dependency group for benchmarks and local
@@ -80,13 +87,10 @@ Never fetch a URL supplied in a request. `/api/tide/const` parses `jsonsrc`
 only as bounded inline JSON (`parse_jsonsrc()` in `tide_app.py`);
 `tests/test_const_jsonsrc.py` checks that no request reaches the network.
 
-The shared Dask scheduler remains mutual-TLS and loopback-only for services
-that use it, including MHW. This Tide change removes only the Tide API's
-client and its `tide-client` credential requirement; it does not stop or
-reconfigure the scheduler, worker, MHW client, or their credentials. The
-`src/dask_client_manager.py` module remains as a no-op compatibility shim;
-the Tide Dask-client removal is deployed. Never commit Dask or HTTPS
-credentials.
+The shared Dask scheduler and worker on VM24 were retired on 2026-12-28.
+Neither Tide nor MHW uses a Dask client any more, and no Tide deployment
+depends on Dask. `src/dask_client_manager.py` remains as a no-op compatibility
+shim. Never commit Dask or HTTPS credentials.
 
 ## Production Notes
 VM24 production serves TPXO10 from the non-git release directory
@@ -94,45 +98,47 @@ VM24 production serves TPXO10 from the non-git release directory
 checkout. The legacy checkout still holds the TPXO9 store used for rollback,
 but its old code is not TLS-compliant and is not a standard rollback path.
 Operator details, rollback commands, and their verification status live in
-`dev_tpxo10/DEPLOYMENT_VM24.md`; host-level Dask TLS operations live in the
-VM24 runbook `/home/odbadmin/python/conf/DASK_TLS_RUNBOOK.md`.
+`dev_tpxo10/DEPLOYMENT_VM24.md`; the VM24 runbook
+`/home/odbadmin/python/conf/DASK_TLS_RUNBOOK.md` is kept as history and for a
+possible later restoration of Dask.
 
 The production runtime is v0.3.4 / API v1.1.0, deployed on 2026-12-28
-(PR #15: `jsonsrc` takes inline JSON only). The previous version, v0.3.3
-(PR #11), was deployed on 2026-11-09; since then Tide no longer connects to
-the shared Dask scheduler. Never modify the release directory before the applicable
-canary passes. Deployments write only runtime manifest files, each staged
-outside the release directory, verified
-by hash, and swapped in with its own atomic rename (Gunicorn runs with
-`--reload`); use `conf/replace_runtime_files.sh` (`deploy`/`restore`) rather
-than hand-typed commands. The renames together are not one transaction: if
-`deploy` fails after the first one, run `restore` before anything else.
-Exception: the v0.3.4 rollout never restores v0.3.3, which still fetches
-remote URLs. Its own recovery section in `dev_tpxo10/DEPLOYMENT_VM24.md`
-takes precedence over that rule and over the script's `restore` hints.
-That script and `conf/https_smoke.sh` are fail-fast and covered by
-`tests/test_ops_scripts.py`. Run both from the merged checkout
-(they are not deployed). A deployment is not complete until
-`conf/pm2_restart_check.sh --pm2-home /home/odbadmin/.pm2` has restarted
-`tide` with the stored environment (no `--update-env`) and printed
-`OK restart`, and the production smoke chained after it with `&&` has
-passed, because launcher changes apply only on restart. The restart check
-ignores an inherited `PM2_HOME`; always name the target daemon with
-`--pm2-home`. If it reports "no running PM2 daemon" or "died or changed
-during the run", stop and report to the owner. Run no `pm2` command at all
-(a `pm2` CLI that cannot reach a daemon starts one), and do not run
-`restore` or rerun the restart and smoke on your own: `restore` does not
-call `pm2`, but it rewrites release files and can trigger a Gunicorn
-`--reload`. Inspect read-only with `pm2_restart_check.sh --daemon-only`,
-which never calls `pm2`, and `ps`. Any recovery, including `restore` and
-`pm2 resurrect`, follows the owner's decision. `https_smoke.sh --out-root`
-gives every attempt its own directory. Rollback status is "components
-validated" at best until an owner-authorized production rollback drill is
-run.
+(PR #15: `jsonsrc` takes inline JSON only). v0.3.5 is prepared, not deployed.
+Never go back to v0.3.3 (deployed on 2026-11-09) or earlier: they fetch remote
+URLs.
 
-Never `pip install` into the shared VM24 py311 by hand. It also serves MHW
-and the Dask scheduler and worker, and Tide and MHW run with `--reload`, so
-they reload as soon as package files change. The owner-authorized Zarr
+Deploy and recover v0.3.5 only with `conf/tide_stop_first.sh deploy|recover`,
+run from the merged checkout as in the v0.3.5 section of
+`dev_tpxo10/DEPLOYMENT_VM24.md`, after the canary passed. It stops `tide` and
+no other app, replaces the files, and starts it, because a running `--reload`
+worker can mix old and new modules. It checks everything it relies on before
+the stop; if it refuses, nothing has changed. The scripts it uses are not
+deployment steps of their own:
+
+- `conf/replace_runtime_files.sh` backs up, replaces, and restores the files
+  in its `MANIFEST`. Never run it while `tide` runs. A changed runtime module
+  must be in `MANIFEST`; it cannot add a file the release does not have.
+- `conf/pm2_app_lifecycle.sh` does the PM2 stop and the stopped -> start.
+- `conf/pm2_restart_check.sh` is not part of a v0.3.5 deployment. Earlier
+  rollouts used it; their sections in the runbook are history.
+
+A deployment is complete only when the script printed `OK stop-first deploy`,
+the HTTPS smoke and `seam_checks` chained after it passed, and no other
+service changed. Dask is not part of it: do not start, stop, or check Dask for
+a Tide deployment. If a check fails, run `recover` with the same `WORK`. If
+`recover` refuses or fails, or the PM2 daemon is missing or unhealthy, stop
+and report to the owner: run no `pm2` command (a `pm2` CLI that cannot reach a
+daemon starts one) and write no release file. `pm2_restart_check.sh
+--daemon-only` and `ps` are safe for a read-only look. The rollback is
+validated in a sandbox only, not in production.
+
+Tests: `tests/test_tide_stop_first.py` (the whole sequence and its failures,
+with dummy apps), `tests/test_v035_runbook.py` (the runbook's commands),
+`tests/test_stop_first_scripts.py`, and `tests/test_ops_scripts.py`.
+
+Never `pip install` into the shared VM24 py311 by hand. It also serves MHW,
+and Tide and MHW run with `--reload`, so they reload as soon as package files
+change. The owner-authorized Zarr
 2.18.7 alignment was applied to the shared VM24 py311 on 2026-11-03 through
 `conf/py311_zarr_align.sh`. The validated stop-first order stopped MHW, Tide,
 the Dask worker, and the Dask scheduler with
