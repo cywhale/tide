@@ -11,13 +11,13 @@ from fastapi.responses import JSONResponse, ORJSONResponse
 from fastapi.encoders import jsonable_encoder
 from contextlib import asynccontextmanager
 from typing import Optional
-from datetime import datetime, timedelta
-from src.model_utils import get_tide_time, get_tide_series, get_tide_map
+from datetime import datetime, timedelta, timezone
+from src.model_utils import get_tide_time, get_tide_series, get_tide_map, parse_query_time, query_span
 import src.config as config
 from src import store_adapter
 from src.store_adapter import COORDINATE_ERROR, bbox_arc, get_zarr_path, valid_lonlat
 from src.query_planner import plan_bbox, get_max_bbox_cells, BboxCapError, EmptyBboxError
-from src.tide_forecast import forecast_router
+from src.tide_forecast import NO_STORE, forecast_router
 
 
 def generate_custom_openapi():
@@ -201,6 +201,31 @@ def _ordered_valid_tokens(text: str, allowed) -> list:
     return out
 
 
+def query_times(start: Optional[str], end: Optional[str]):
+    """The first and last time of a query, and whether its reply may be cached:
+    only if both are fixed moments. Both use the same current time."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    def parse(name, text):
+        try:
+            return parse_query_time(text, now)
+        except (ValueError, OverflowError) as exc:
+            raise invalid(name) from exc
+
+    def invalid(name):
+        return HTTPException(status_code=400, detail=f"Invalid {name} datetime format")
+
+    first, fixed = (pd.Timestamp(now), False) if start is None else parse("start", start)
+    if end is None:
+        return first, first, fixed
+    last, end_fixed = parse("end", end)
+    try:
+        span = query_span(first, last, timedelta(days=config.timeLimit))
+    except (ValueError, OverflowError) as exc:      # the later one does not fit; see query_span()
+        raise invalid("start" if first.value > last.value else "end") from exc
+    return *span, fixed and end_fixed
+
+
 def _query_example(value):
     return {"example": value}
 
@@ -226,7 +251,7 @@ async def get_tide(
     lat1: Optional[float] = Query(
         None, description="Latitude of the second bbox endpoint, in [-90, 90]."),
     start: Optional[str] = Query(
-        None, description="Start datetime (UTC). If omitted, current datetime is used.",
+        None, description="Start datetime (UTC). If omitted, the current time is used.",
         json_schema_extra=_query_example("2023-07-25T00:00:00")),
     end: Optional[str] = Query(
         None, description="End datetime (UTC). Point time series are limited to 30 days.",
@@ -256,6 +281,12 @@ async def get_tide(
     * Small bbox map: `/api/tide?lon0=-158.2&lon1=-157.6&lat0=21.0&lat1=21.6&start=2023-07-25T00:00:00&sample=5`
     * Units: z tide height is cm; u and v tidal-current components are cm/s.
 
+    #### Times
+    * A time without an offset is UTC. `Z` and offsets are converted: `2026-12-29T14:10%2B08:00` is 06:10 UTC. In a URL, write the `+` of an offset as `%2B`. Output times have the offset of the earlier of `start` and `end`.
+    * A series has a value every hour from the earlier time, minutes and seconds included (06:10, 07:10, ...), up to the later one or 30 days (721 values). A bbox has only the earlier time.
+    * `now`, `today`, and an omitted `start` are the current time; a time of day alone is on the current UTC date.
+    * An illegal offset, a zone name other than `UTC`, `GMT`, and `Z` (`CST`, `GMT+8`), or more than one offset returns HTTP 400, as does a datetime outside the supported range. In JavaScript, use `Date.toISOString()`.
+
     #### Longitudes and bounding boxes
     * Longitudes may be in [-180, 180] or [0, 360]. Output longitudes are the model grid in (-180, 180].
     * A bbox needs both `lon1` and `lat1`. Without both, or if it is under one grid cell in both directions, the query is the point `lon0`, `lat0`.
@@ -284,33 +315,11 @@ async def get_tide(
             raise HTTPException(
                 status_code=400, detail="Invalid constituents. Allowed constituents are 'q1','o1','p1','k1','n2','m2','s1','s2','k2','m4','ms4','mn4','2n2','mf','mm'")
 
-    if start is None:
-        start_date = pd.to_datetime(datetime.now())
-    else:
-        try:
-            start_date = pd.to_datetime(start)
-        except ValueError:
-            raise HTTPException(
-                status_code=400, detail="Invalid start datetime format")
-
-    if end is None:
-        end_date = start_date
-    else:
-        try:
-            end_date = pd.to_datetime(end)
-            if (end_date - start_date).days > config.timeLimit:
-                end_date = start_date + timedelta(days=config.timeLimit)
-        except ValueError:
-            raise HTTPException(
-                status_code=400, detail="Invalid end datetime format")
-
-    if end_date < start_date:
-        start_date, end_date = end_date, start_date
+    start_date, end_date, cacheable = query_times(start, end)
 
     if sample is None or sample <= 0:
         sample = 5
 
-    tide_time, dtime = get_tide_time(start_date, end_date)
     output_mode = 'time'
     if mode is None:
         mode = 'list'
@@ -327,7 +336,8 @@ async def get_tide(
             is_point = below_one_cell(east - west, abs(lat1 - lat0))
 
         if is_point:
-            # Only one point, no date range limitation
+            # Only one point: hourly, limited by query_times()
+            tide_time, dtime = get_tide_time(start_date, end_date)
             tol, default_tol = resolve_tolerance(tol)
 
             # v0.3.0 Stage 3: nearest-point selection + per-variable hc via
@@ -379,8 +389,7 @@ async def get_tide(
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             glon, glat = config.adapter.coord_values(dsub)
             # if not single-pont mode, only allow one datetime moment
-            tide_time = tide_time[0:1]
-            dtime = dtime[0:1]
+            tide_time, dtime = get_tide_time(start_date, start_date)
             tide = get_tide_map(config.adapter, dsub, tide_time,
                                 format='netcdf', type=variables, drop_dim=True)
             output_mode = 'map'
@@ -392,7 +401,7 @@ async def get_tide(
                              output_mode + ',truncate' if 'truncate' in mode else output_mode,
                              # output_mode + ',truncate' if 'truncate' in mode and output_mode == 'map' else output_mode,
                              absmax=10000.0)
-        return ORJSONResponse(content=jsonable_encoder(out))
+        return ORJSONResponse(content=jsonable_encoder(out), headers=None if cacheable else NO_STORE)
         #else:
         #    out = tide_to_output(tide, dsub.coords['lon'].values, dsub.coords['lat'].values, variables, 'dataframe')
         #    return ORJSONResponse(content=out.to_dicts())

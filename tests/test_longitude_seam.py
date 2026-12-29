@@ -104,7 +104,7 @@ def usno(monkeypatch):
             pass
 
         def json(self):
-            return {}
+            return {"properties": {"data": {"sundata": [], "moondata": []}}}
 
     monkeypatch.setattr(tf, "_usno_cache", {})
     monkeypatch.setattr(tf.requests, "get", lambda url, params, timeout: sent.append(params) or Reply())

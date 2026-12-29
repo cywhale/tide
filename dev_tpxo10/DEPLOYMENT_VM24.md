@@ -19,6 +19,8 @@ plus a hot patch of two Tide files). API version: v1.1.0.
 - v0.3.5 / API v1.1.0 (circular longitude selection; PR #17, deployed from the
   PR #18 merge commit `4ec98e01d32760527e5fcdf416941e2256619deb`): deployed to
   production on 2026-12-29. See "v0.3.5 rollout" and the deployment evidence.
+- v0.3.6 / API v1.1.0 (exact query times): not deployed yet. See
+  "v0.3.6 rollout".
 - Shared py311 maintenance, 2026-11-03: Zarr aligned from 2.18.6 to 2.18.7,
   and no other package changed. This was not a release and not a runtime
   deployment; see "Py311 Zarr alignment".
@@ -417,6 +419,250 @@ matched the commit. No service was stopped, started, or restarted, and no
   See "MHW facts for the maintenance" and "MHW restart and post-restart
   smoke".
 
+## v0.3.6 rollout: exact query times (not deployed yet)
+
+v0.3.6 predicts for the time asked, in UTC (see `change_log.md`); the API
+version stays v1.1.0. Three runtime files change: `src/model_utils.py`,
+`src/tide_forecast.py`, and `tide_app.py`. No store, dependency, nginx, PM2, or
+configuration changes.
+
+| Status | Item |
+|---|---|
+| Done locally | the suite with both stores; six-file deploy, failures, and recovery with dummy apps; the blocks below, with the checks against a local stand-in for nginx and the real store; the purge on made-up files and in an offline nginx 1.30.9 container |
+| Not done, on VM24 | the suite with py311; the canary; the rehearsal on the real PM2 5.4.2 with an isolated `PM2_HOME`; the read-only preview of the real cache |
+| Not given | the owner's authorization for any step on VM24. Each step below needs it |
+
+**Stop first**, as for v0.3.5: only with `conf/tide_stop_first.sh`, only the
+PM2 app `tide`. It replaces six files now; `src/model_utils.py` is new in the
+manifest.
+
+**Recovery target.** v0.3.5, never below v0.3.4, whose `jsonsrc` fix the script
+requires. Use only this rollout's checkout and `WORK`. The v0.3.5 checkout's
+script knows five files: with v0.3.6 live it refuses before the stop.
+
+**Purge the cache, after the deployment and after a recovery.** The public
+frontend keeps replies: a fixed URL for up to 10 days, and an old "current
+time" reply without end, because the new reply says `no-store` and so never
+replaces it. Without the purge, users keep getting old values.
+`conf/tide_cache_purge.py` removes the entries of `/api/tide` and
+`/api/tide/forecast` and nothing else: not `/api/tide/const`, Swagger, or
+another service. The owner runs it in the maintenance window. No nginx reload
+is needed.
+
+### v0.3.6 setup and checks
+
+Check out the merge commit detached at `$SRC` on VM24, from a git bundle as
+in earlier rollouts. Run everything in one bash shell.
+
+```bash
+SHA=${SHA:?set SHA to the full merge commit of the v0.3.6 PR}
+OLD_SHA=4ec98e01d32760527e5fcdf416941e2256619deb    # v0.3.5
+HOST=eco.odb.ntu.edu.tw
+REL=/home/odbadmin/python/tide_tpxo10_atlas_v2
+SRC=/home/odbadmin/tmp/tide-v036-$SHA
+SMOKE=/home/odbadmin/tmp/tide-v036-$SHA-smoke
+PRIMED=     # set by an OK of `checks prime`; without it, no deployment
+
+# source_is COMMIT: SRC is a clean checkout of it. A failing git is not "clean".
+source_is() {
+  local head changes
+  head=$(git -C "$SRC" rev-parse HEAD) && [ "$head" = "$1" ] \
+    && changes=$(git -C "$SRC" status --porcelain) && [ -z "$changes" ] \
+    && echo "OK source $1"
+}
+
+# tide_release deploy|recover: see the header of conf/tide_stop_first.sh.
+tide_release() {
+  "$SRC/conf/tide_stop_first.sh" "$1" --rel "$REL" --src "$SRC" \
+    --commit "$SHA" --base "$OLD_SHA" --work "$WORK"
+}
+
+primed() { [ "$PRIMED" = "$SHA" ] || { echo "FAIL: no OK prime; nothing was stopped" >&2; return 1; }; }
+
+# checks MODE [PORT]: see the header of conf/tide_rollout_checks.py. It ends with
+# "OK MODE: ..." only if every check passed.
+checks() {
+  /home/odbadmin/.pyenv/versions/py311/bin/python -I "$SRC/conf/tide_rollout_checks.py" "$@"
+}
+
+source_is "$SHA"
+```
+
+The `OK source` line must appear. Then, before production, steps 1 to 5 of
+"v0.3.5 setup and checks" with this section's setup: the baseline (the 15
+files are v0.3.5 now), the PM2 version, the rehearsal of `deploy` and `recover`
+on the real PM2 5.4.2 (repeat it: the manifest changed), the complete suite
+with py311 and both stores, and the canary on 8041. Whole-hour queries must
+equal production:
+
+```bash
+"$SRC/conf/https_smoke.sh" --host "$HOST" --mode same --prod-port 443 --out-root "$SMOKE" \
+  && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode same --prod-port 443 --out-root "$SMOKE" \
+       --query 'api/tide/const?lon=122.36,-70.9137&lat=25.02,41.6212&append=z,u,v&mode=row' \
+  && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode same --prod-port 443 --out-root "$SMOKE" \
+       --query 'api/tide?lon0=-158.2&lon1=-157.6&lat0=21.0&lat1=21.6&start=2023-07-25&sample=1' \
+  && checks time 8041
+```
+
+Stop the canary and confirm that its PID and the 8041 listener are gone.
+
+### v0.3.6 purge tool
+
+The owner does this, before the deployment. Nobody runs the copy in the
+checkout with other rights: the service account can change it. Install a
+root-owned copy, then check the copy:
+
+```bash
+sudo install -d -o root -g root -m 0755 /run/tide-purge-v036
+```
+
+```bash
+sudo install -o root -g root -m 0644 "$SRC/conf/tide_cache_purge.py" /run/tide-purge-v036/tide_cache_purge.py
+```
+
+```bash
+echo "e112b805a101081349394c8689d82eb89b9f643e2adfc5e62c7a238819e43a68  /run/tide-purge-v036/tide_cache_purge.py" | sha256sum -c -
+```
+
+Only after `OK`, look at the real cache. This removes nothing:
+
+```bash
+sudo -u nginx /usr/bin/python3 -I /run/tide-purge-v036/tide_cache_purge.py preview
+```
+
+| Output | Meaning | Then |
+|---|---|---|
+| `OK preview: purge would remove N` | every Tide entry is recognized | go on. N = 0 is not plausible before the deployment: stop and find out why |
+| `need confirming; nothing was removed` | Tide entries under another host name or spelling | stop. `purge` refuses as well, before it removes anything. Find out what they are; an odd URL sent by a scanner goes away when it expires |
+| any other `FAIL: ...; nothing was removed` | the cache could not be read or is not as expected | stop, report |
+
+Only counts are printed. The tool reads the fixed header of each entry and the
+key that follows, not the response.
+
+### v0.3.6 deploy
+
+Keep clear of 07:30 and 20:30, as for v0.3.5. First store known replies of
+v0.3.5, so that the checks after the purge prove something:
+
+```bash
+PRIMED=
+checks prime && PRIMED=$SHA
+```
+
+| Last line | Then |
+|---|---|
+| `OK prime: ...` | deploy |
+| `RETRY prime: ... cache STALE` (or `UPDATING`, `EXPIRED`) | all replies are right, but nginx was just renewing one. Wait about 10 s and run the block once more, **once only**. Anything but `OK prime` then: stop, report |
+| `FAIL prime: ...` | an HTTP or TLS error, a wrong or malformed reply, a missing or another cache status. No second try: stop, report |
+
+Without `OK prime`, `tide` must not be stopped; the next block refuses. Do not
+purge, change nginx, or relax a check to get it.
+
+```bash
+WORK=/home/odbadmin/tmp/tide-v036-deploy-$(date +%Y%m%dT%H%M%S)
+primed && source_is "$SHA" && tide_release deploy \
+  && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode prod --prod-port 443 --out-root "$SMOKE" \
+  && checks time 443
+```
+
+If the chain does not end with `OK time`, go to "v0.3.6 recovery". Users
+still get old cached values now, so the owner purges at once:
+
+```bash
+sudo -u nginx /usr/bin/python3 -I /run/tide-purge-v036/tide_cache_purge.py purge
+```
+
+| Output | Meaning | Then |
+|---|---|---|
+| `OK purge: removed N; M are new since it started` | done. M need not be 0: users keep asking | go on |
+| `...; nothing was removed` | it stopped before the first removal | find the cause; the cache still has old values |
+| `some entries may have been removed`, or `N entries were removed, but the check after it failed` | it stopped in the middle or could not confirm the result | find the cause first. Do not simply run it again |
+
+nginx may answer from an open file for some more seconds. In the offline
+container the last old reply came 21 to 26 s after the purge; 35 s is chosen
+from that and is no guarantee, which is why the values are checked:
+
+```bash
+sleep 35
+checks cache
+```
+
+`checks cache` compares content, not only the cache status:
+
+- 06:10 UTC is labelled `2026-12-29T06:10:00+00:00` and has the known z of
+  -16.415 cm (v0.3.5: the same label, -13.352). The first reply is `MISS` or
+  `HIT`, the second `HIT`.
+- Without `start`: the time is the current UTC time to 2 s and advances, z is a
+  number and the same as when that time is asked for as `start`, and both
+  replies are `no-store` and `MISS`.
+- Forecast for 2026-12-29 at 123.442, 25.086 in +05:45: `meta.timezone`,
+  `local_date`, and every event have that offset, and each HIGH and LOW is
+  within 5 minutes and 0.5 cm of a series computed every minute. v0.3.5 is 14 to
+  16 minutes late. The first reply is `MISS` or `HIT`, the one after a complete
+  reply `HIT`.
+- Forecast without a date: today, with valid tide events, `no-store`, `MISS`.
+- `/api/tide/const` is still `HIT`: it was not purged.
+
+A line `NOTE: USNO status: ...` means that sun/moon data is missing now. That is
+no failure: the tide is checked all the same, and such a reply must be
+`no-store` and `MISS`. If the data is back at the second request, a third one
+must be `HIT`. nginx removes `X-Accel-Expires`, so only `checks time 8041`, on
+the canary, looks for it.
+
+Without a last line `OK cache`, the deployment has not succeeded. Wait and check
+once more; if it fails again, stop and report.
+
+Then compare by hand: one cached URL each of MHW, GHRSST, and WOA23 is still
+`HIT`; the same four Tide queries through `service.oc.ntu.edu.tw` agree; the
+baseline of the other services (PIDs, restart counts, HTTPS) is unchanged; and
+`tide` has no new error in its log. The deployment is complete only then.
+
+**Expected in the nginx error log**, for up to about 10 hours: `[crit]` lines
+`unlink() "..." failed (2: No such file or directory)`, at most one for each
+purged entry, when nginx expires what is already gone. Accept only these, for
+files under the cache directory and after this purge. Look into any other
+`[crit]` line.
+
+**Effect of `no-store`.** nginx lets one request at a time through for the same
+uncached URL. Requests for the same "current time" URL therefore wait for each
+other, about 0.5 s each. In the offline container, with a stand-in that
+answers in 0.1 s, the last of 10 simultaneous requests was answered after
+4.6 s and of 20 after 5.1 s. The default limit of that wait is about 5 s; it is
+not a limit of the total response time, to which Tide's own time and, for the
+forecast, USNO's are added. This was not measured in production.
+
+### v0.3.6 recovery
+
+If the script refused before the stop, nothing has changed and `tide` still
+runs v0.3.5: fix the cause. After any later failure, a failed check included,
+run this in the same shell with the `WORK` of this attempt:
+
+```bash
+tide_release recover \
+  && "$SRC/conf/https_smoke.sh" --host "$HOST" --mode prod --prod-port 443 --out-root "$SMOKE" \
+  && checks recovered 443
+```
+
+The states it handles are those in the table of "v0.3.5 recovery", with
+v0.3.5 as the old version and six files. If it refuses or fails, stop and
+report: run no `pm2` command and copy no file by hand.
+
+If v0.3.6 has served any request, its replies are in the cache, too. The owner
+runs the same `purge` command again, and then:
+
+```bash
+sleep 35
+checks recovered-cache
+```
+
+It wants the values, labels, and events of v0.3.5 twice, for the fixed URLs of
+`/api/tide` and the forecast: first `MISS` or `HIT`, then `HIT`. It does not ask
+for `no-store`, which v0.3.5 does not send.
+
+v0.3.5 caches "current time" replies again; that is its known behavior. A later
+deployment of v0.3.6 starts from the beginning, with a new `WORK` and another
+purge.
+
 ## v0.3.5 rollout: longitude selection (deployed 2026-12-29)
 
 This rollout ran on 2026-12-29 at
@@ -599,6 +845,10 @@ stopped, only a leftover `tide_app:app` process blocks the start.
 It never writes a file while `tide` runs. If it refuses for any other reason,
 or fails, stop and report to the owner: run no `pm2` command and copy no file
 by hand, even if an error of an inner script names a `restore` command.
+
+Once v0.3.6 is live, this recovery no longer applies: this checkout's script
+knows five files, not the sixth, and refuses before the stop. Use "v0.3.6
+recovery" and never the `WORK` of this rollout.
 
 Now that v0.3.5 is live, "v0.3.4 recovery"
 below no longer applies as written: its contained version would replace only

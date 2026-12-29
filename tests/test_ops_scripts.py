@@ -22,16 +22,18 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REPLACE = REPO_ROOT / "conf" / "replace_runtime_files.sh"
 SMOKE = REPO_ROOT / "conf" / "https_smoke.sh"
-MANIFEST = ("conf/start_app.sh", "src/dask_client_manager.py", "src/store_adapter.py", "src/tide_forecast.py",
-            "tide_app.py")
+MANIFEST = ("conf/start_app.sh", "src/dask_client_manager.py", "src/model_utils.py", "src/store_adapter.py",
+            "src/tide_forecast.py", "tide_app.py")
 OLD = {"conf/start_app.sh": "#!/bin/bash\necho old launcher\n",
        "tide_app.py": "OLD_APP = True\n",
        "src/dask_client_manager.py": "OLD_CLIENT = True\n",
+       "src/model_utils.py": "OLD_MODEL = True\n",
        "src/store_adapter.py": "OLD_ADAPTER = True\n",
        "src/tide_forecast.py": "OLD_FORECAST = True\n"}
 NEW = {"conf/start_app.sh": "#!/bin/bash\necho new launcher\n",
        "tide_app.py": "NEW_APP = True\n",
        "src/dask_client_manager.py": "NEW_CLIENT = True\n",
+       "src/model_utils.py": "NEW_MODEL = True\n",
        "src/store_adapter.py": "NEW_ADAPTER = True\n",
        "src/tide_forecast.py": "NEW_FORECAST = True\n"}
 OTHER = {"__init__.py": "",
