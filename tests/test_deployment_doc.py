@@ -2326,10 +2326,11 @@ def test_the_open_descriptor_of_the_purge_tool_is_left_for_later():
 def test_agents_does_not_send_every_failure_to_recovery():
     agents = _flat((DOC.parents[1] / "AGENTS.md").read_text())
     rules = agents[agents.index("decides about a failure:"):agents.index("If `recover` refuses or fails")].split(" - ")[1:]
-    assert len(rules) == 4
-    assert "no `recover`" in rules[0] and "run `recover` with the same `WORK`" in rules[1]
-    assert "purge or `checks cache`" in rules[2] and "do not switch versions" in rules[2]
-    assert "new authorization" in rules[3]
+    assert len(rules) == 5
+    assert "no `recover`" in rules[0] and "run `recover` with the same `WORK`" in rules[2]
+    assert "no `NEXT` line" in rules[1] and "unknown" in rules[1] and "no `recover`" in rules[1]
+    assert "purge or `checks cache`" in rules[3] and "do not switch versions" in rules[3]
+    assert "new authorization" in rules[4]
 
 
 def _v036_sums():

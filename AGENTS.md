@@ -129,7 +129,11 @@ purged Tide's nginx cache, `checks cache` passed, and no other service changed.
 Dask is not part of it: do not start, stop, or check Dask for a Tide
 deployment. The table in the runbook's "v0.3.6 recovery" decides about a failure:
 
-- before the stop: stop, no `recover`;
+- certainly before the stop: stop, no `recover`;
+- no `NEXT` line and not certain how far the script got (killed, output lost):
+  the state is unknown and `tide` may be stopped. Do not assume that the old
+  version still runs. Only read PM2, runtime hashes, backups, and log; no
+  `recover`; report to the owner;
 - after the stop, in the script, the HTTPS smoke, or `checks time 443`: run
   `recover` with the same `WORK`, if the PM2 daemon is healthy;
 - only in the purge or `checks cache`: report; do not switch versions over it;

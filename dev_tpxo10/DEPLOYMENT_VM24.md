@@ -665,12 +665,23 @@ Not every failure leads here. Nothing in this section is an authorization.
 
 | Situation | Then |
 |---|---|
-| Before the stop: `OK prime` is missing, or the deploy script refuses. It prints no `NEXT` line, or one saying that `tide` was not stopped | **No recovery.** Nothing has changed and `tide` still runs v0.3.5. Stop, find the cause |
+| Before the stop, for certain: the deploy script was never started (no `OK prime` or no `OK source`), its `NEXT` line says that `tide` was not stopped, or it ended by itself (exit status 1) with the `FAIL` line of a check that comes before the stop | **No recovery.** Nothing has changed and `tide` still runs v0.3.5. Stop, find the cause |
+| There is no `NEXT` line, and it is not certain how far the script got: it was killed, or the connection or its output was lost | **State unknown: no recovery.** Look without changing anything, as below, and report; the owner decides |
 | After the stop: replacing the files or the start fails (the `NEXT` line then says that `tide` may be stopped), or the HTTPS smoke or `checks time 443` fails | **Recover**, as approved with the deployment: in the same shell, with the `WORK` of this attempt, and only while the PM2 daemon is healthy. `recover` checks the daemon, the files, and the backups before it changes anything |
 | Only the purge or `checks cache` fails, and `checks time 443`, run once more, ends with `OK time` | **No recovery.** v0.3.6 itself works and the cache is the problem. Stop, report; do not switch versions over it |
 | Only a comparison by hand fails: another service, the Hidy proxy, the log | **No recovery.** Stop, report; the owner decides |
 | The PM2 daemon is missing or unhealthy, the state of the backups is unknown, or `recover` refuses or fails | **Stop, report.** Run no `pm2` command and copy no file by hand |
 | The deployment is over, and the owner wants v0.3.5 back | **Only with a new authorization** by the owner: first "Going back later" |
+
+**A missing `NEXT` line does not mean that `tide` was not stopped.** A script that is
+killed may not get to print it, with `tide` already stopped and the files
+replaced in part. So do not assume that v0.3.5 still runs. Only read, in this
+order: whether the script still runs (`ps`; if so, leave it alone); the PM2 daemon
+(`conf/pm2_restart_check.sh --daemon-only`) and, only if it is healthy, `tide`
+(`conf/pm2_app_lifecycle.sh status --name tide`); the hashes of the 15 runtime
+files against both commits; the backups in `WORK`, if it exists
+(`conf/replace_runtime_files.sh verify-backup`); and the log of `tide`. Report what
+you found, and what you could not find out, to the owner.
 
 **Going back later.** The authorization of 2026-12-30 ended with that
 deployment, and its shell is closed. After the owner has authorized this

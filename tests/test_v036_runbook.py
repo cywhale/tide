@@ -224,6 +224,20 @@ def test_only_a_failure_of_the_deployment_itself_leads_to_a_recovery():
     assert "new authorization" in _then("deployment is over")
 
 
+def test_a_missing_next_line_is_an_unknown_state_and_not_a_refusal():
+    """A killed script may print nothing although tide is already stopped."""
+    unknown = _then("no `NEXT` line")
+    assert "unknown" in unknown and "no recovery" in unknown and "owner decides" in unknown
+    before = next(s for s in _situations() if s.startswith("Before the stop"))
+    assert "for certain" in before and "no `NEXT`" not in before
+    recovery = SECTION[SECTION.index("### v0.3.6 recovery"):]
+    look = recovery[recovery.index("**A missing `NEXT` line"):recovery.index("**Going back later.**")]
+    assert "not assume that v0.3.5 still runs" in " ".join(look.split())
+    order = [look.index(what) for what in ("--daemon-only", "status --name tide", "runtime\nfiles", "verify-backup", "log of `tide`")]
+    assert order == sorted(order)                       # the pm2 command only after the daemon was seen
+    assert "tide_release" not in look and "```" not in look
+
+
 def test_the_script_says_which_side_of_the_stop_it_is_on():
     """The table tells the two apart by the NEXT line of conf/tide_stop_first.sh."""
     script = (ROOT / "conf" / "tide_stop_first.sh").read_text()
