@@ -19,8 +19,9 @@ plus a hot patch of two Tide files). API version: v1.1.0.
 - v0.3.5 / API v1.1.0 (circular longitude selection; PR #17, deployed from the
   PR #18 merge commit `4ec98e01d32760527e5fcdf416941e2256619deb`): deployed to
   production on 2026-12-29. See "v0.3.5 rollout" and the deployment evidence.
-- v0.3.6 / API v1.1.0 (exact query times): not deployed yet. See
-  "v0.3.6 rollout".
+- v0.3.6 / API v1.1.0 (exact query times; PR #20, deployed from the PR #21
+  merge commit `8b8b401077d7a89882b02f15c4ad65b20013b182`): deployed to
+  production on 2026-12-30. See "v0.3.6 rollout" and the deployment evidence.
 - Shared py311 maintenance, 2026-11-03: Zarr aligned from 2.18.6 to 2.18.7,
   and no other package changed. This was not a release and not a runtime
   deployment; see "Py311 Zarr alignment".
@@ -34,9 +35,10 @@ plus a hot patch of two Tide files). API version: v1.1.0.
   files (`tide_app.py`, `__init__.py`, `src/*.py`, `conf/start_app.sh`,
   `conf/ecosystem.config.js`) with the deployed commit. Docs, tests, and
   notebooks are not deployed and may lag.
-- Code: v0.3.5 since 2026-12-29, commit `4ec98e0`: `src/store_adapter.py`,
-  `src/tide_forecast.py`, and `tide_app.py` changed from v0.3.4.
-- Earlier code: v0.3.4 (`tide_app.py` from PR #15, merge commit `680ec33`) from
+- Code: v0.3.6 since 2026-12-30, commit `8b8b401`: `src/model_utils.py`,
+  `src/tide_forecast.py`, and `tide_app.py` changed from v0.3.5.
+- Earlier code: v0.3.5 (commit `4ec98e0`: `src/store_adapter.py`,
+  `src/tide_forecast.py`, and `tide_app.py`) from 2026-12-29. v0.3.4 (`tide_app.py` from PR #15, merge commit `680ec33`) from
   2026-12-28. The Dask-client-removal runtime manifest from PR #11, merge commit
   `f9c1e47f14f3048a5a04d117c4cb8c05943bc5f8`, was deployed on 2026-11-09
   and is designated v0.3.3 / API v1.1.0. Before the v0.3.2 deployment it ran
@@ -419,18 +421,28 @@ matched the commit. No service was stopped, started, or restarted, and no
   See "MHW facts for the maintenance" and "MHW restart and post-restart
   smoke".
 
-## v0.3.6 rollout: exact query times (not deployed yet)
+## v0.3.6 rollout: exact query times (deployed 2026-12-30)
+
+This rollout ran on 2026-12-30 at
+`8b8b401077d7a89882b02f15c4ad65b20013b182`. The suite, the canary, the deploy
+block (07:52:58 to 07:53:26), the owner's purge (418 entries), and `checks cache`
+passed. The rehearsal of `7840976` was reused, because only a test file differs.
+From 8040's connection state and Gunicorn's log, the service was interrupted for
+about 15 s; what users of the public frontend saw was not measured. No recovery
+was needed. The evidence, with its limits and one accepted exception, is in
+`dev_tpxo10/deployment/2026-12-30_v036_query_time.md`.
+
+The deployment procedure below is kept for audit. **"v0.3.6 recovery" is the
+valid way back while v0.3.6 is live**, if the owner authorizes it anew, with
+`SHA` the commit above and
+`WORK=/home/odbadmin/tmp/tide-v036-deploy-20261230T075258`.
 
 v0.3.6 predicts for the time asked, in UTC (see `change_log.md`); the API
 version stays v1.1.0. Three runtime files change: `src/model_utils.py`,
 `src/tide_forecast.py`, and `tide_app.py`. No store, dependency, nginx, PM2, or
 configuration changes.
 
-| Status | Item |
-|---|---|
-| Done locally | the suite with both stores; six-file deploy, failures, and recovery with dummy apps; the blocks below, with the checks against a local stand-in for nginx and the real store; the purge on made-up files and in an offline nginx 1.30.9 container |
-| Not done, on VM24 | the suite with py311; the canary; the rehearsal on the real PM2 5.4.2 with an isolated `PM2_HOME`; the read-only preview of the real cache |
-| Not given | the owner's authorization for any step on VM24. Each step below needs it |
+Every step on VM24 needed the owner's authorization. So does a later recovery.
 
 **Stop first**, as for v0.3.5: only with `conf/tide_stop_first.sh`, only the
 PM2 app `tide`. It replaces six files now; `src/model_utils.py` is new in the
@@ -490,7 +502,7 @@ source_is "$SHA"
 
 The `OK source` line must appear. Then, before production, steps 1 to 5 of
 "v0.3.5 setup and checks" with this section's setup: the baseline (the 15
-files are v0.3.5 now), the PM2 version, the rehearsal of `deploy` and `recover`
+files were v0.3.5 then), the PM2 version, the rehearsal of `deploy` and `recover`
 on the real PM2 5.4.2 (repeat it: the manifest changed), the complete suite
 with py311 and both stores, and the canary on 8041. Whole-hour queries must
 equal production:
@@ -508,7 +520,7 @@ Stop the canary and confirm that its PID and the 8041 listener are gone.
 
 ### v0.3.6 purge tool
 
-The owner does this, before the deployment. Nobody runs the copy in the
+The owner does this in a terminal on VM24, before the deployment. Nobody runs the copy in the
 checkout with other rights: the service account can change it. Install a
 root-owned copy, then check the copy:
 
@@ -565,8 +577,9 @@ primed && source_is "$SHA" && tide_release deploy \
   && checks time 443
 ```
 
-If the chain does not end with `OK time`, go to "v0.3.6 recovery". Users
-still get old cached values now, so the owner purges at once:
+If the chain does not end with `OK time`, do not go on: the table in "v0.3.6
+recovery" says whether to recover. After `OK time`, users still get old cached
+values, so the owner purges at once:
 
 ```bash
 sudo -u nginx /usr/bin/python3 -I /run/tide-purge-v036/tide_cache_purge.py purge
@@ -610,12 +623,27 @@ must be `HIT`. nginx removes `X-Accel-Expires`, so only `checks time 8041`, on
 the canary, looks for it.
 
 Without a last line `OK cache`, the deployment has not succeeded. Wait and check
-once more; if it fails again, stop and report.
+once more; if it fails again, stop and report. This alone, like a failed purge,
+is no reason to recover: see the table in "v0.3.6 recovery".
 
 Then compare by hand: one cached URL each of MHW, GHRSST, and WOA23 is still
-`HIT`; the same four Tide queries through `service.oc.ntu.edu.tw` agree; the
-baseline of the other services (PIDs, restart counts, HTTPS) is unchanged; and
-`tide` has no new error in its log. The deployment is complete only then.
+`HIT`; the Hidy proxy passes the checks below; the baseline of the other services
+(PIDs, restart counts, HTTPS) is unchanged; and `tide` has no new error in its
+log. The deployment is complete only then.
+
+**Hidy proxy.** `service.oc.ntu.edu.tw/data/eco` is the frontend proxy of the
+Hidy viewer, not a general proxy for Tide. Hidy asks for the tide at a time or
+over a period, so only `/api/tide` is checked through it:
+
+| Query through the proxy | Must hold |
+|---|---|
+| a fixed time | the same bytes as the same query on 443, and the known z |
+| a time range as Hidy sends it (`append=z,u,v&mode=truncate`) | the same bytes as on 443; every hour is there, in the notation asked for |
+| no `start`, several times | `MISS` and `no-store`; the label is the UTC time of that request and advances; z is that of the same time asked for as `start`. Replies of different moments need not be equal |
+
+Check `/api/tide/forecast`, `/api/tide/const`, and OpenAPI directly on 443, where
+nothing asked for above is relaxed. The proxy answered HTTP 400 for these three
+on 2026-12-30. Do not count that as a pass, and do not recover because of it.
 
 **Expected in the nginx error log**, for up to about 10 hours: `[crit]` lines
 `unlink() "..." failed (2: No such file or directory)`, at most one for each
@@ -633,9 +661,100 @@ forecast, USNO's are added. This was not measured in production.
 
 ### v0.3.6 recovery
 
-If the script refused before the stop, nothing has changed and `tide` still
-runs v0.3.5: fix the cause. After any later failure, a failed check included,
-run this in the same shell with the `WORK` of this attempt:
+Not every failure leads here. Nothing in this section is an authorization.
+
+| Situation | Then |
+|---|---|
+| Before the stop, for certain: the deploy script was never started (no `OK prime` or no `OK source`), its `NEXT` line says that `tide` was not stopped, or it ended by itself (exit status 1) with the `FAIL` line of a check that comes before the stop | **No recovery.** Nothing has changed and `tide` still runs v0.3.5. Stop, find the cause |
+| There is no `NEXT` line, and it is not certain how far the script got: it was killed, or the connection or its output was lost | **State unknown: no recovery.** Look without changing anything, as below, and report; the owner decides |
+| After the stop: replacing the files or the start fails (the `NEXT` line then says that `tide` may be stopped), or the HTTPS smoke or `checks time 443` fails | **Recover**, as approved with the deployment: in the same shell, with the `WORK` of this attempt, and only while the PM2 daemon is healthy. `recover` checks the daemon, the files, and the backups before it changes anything |
+| Only the purge or `checks cache` fails, and `checks time 443`, run once more, ends with `OK time` | **No recovery.** v0.3.6 itself works and the cache is the problem. Stop, report; do not switch versions over it |
+| Only a comparison by hand fails: another service, the Hidy proxy, the log | **No recovery.** Stop, report; the owner decides |
+| The PM2 daemon is missing or unhealthy, the state of the backups is unknown, or `recover` refuses or fails | **Stop, report.** Run no `pm2` command and copy no file by hand |
+| The deployment is over, and the owner wants v0.3.5 back | **Only with a new authorization** by the owner: first "Going back later" |
+
+**A missing `NEXT` line does not mean that `tide` was not stopped.** A script that is
+killed may not get to print it, with `tide` already stopped and the files
+replaced in part. So do not assume that v0.3.5 still runs. Only read, in this
+order: whether the script still runs (`ps`; if so, leave it alone); the PM2 daemon
+(`conf/pm2_restart_check.sh --daemon-only`) and, only if it is healthy, `tide`
+(`conf/pm2_app_lifecycle.sh status --name tide`); the hashes of the 15 runtime
+files against both commits; the backups in `WORK`, if it exists
+(`conf/replace_runtime_files.sh verify-backup`); and the log of `tide`. Report what
+you found, and what you could not find out, to the owner.
+
+**Going back later.** The authorization of 2026-12-30 ended with that
+deployment, and its shell is closed. After the owner has authorized this
+recovery, keep clear of 07:30 and 20:30, open one new bash shell, set `SHA` as at
+the top of this section, and run the setup block. Then:
+
+1. Confirm what is there. This changes nothing:
+
+```bash
+WORK=/home/odbadmin/tmp/tide-v036-deploy-20261230T075258
+same_files() {   # same_files COMMIT DIR COUNT FILE...: DIR holds these files of COMMIT
+  local commit=$1 dir=$2 count=$3 f
+  shift 3
+  [ $# = "$count" ] || { echo "FAIL: $# files, expected $count" >&2; return 1; }
+  for f in "$@"; do
+    [ "$(git -C "$SRC" rev-parse "$commit:$f")" = "$(git hash-object --no-filters -- "$dir/$f")" ] \
+      || { echo "FAIL: $dir/$f is not that of $commit" >&2; return 1; }
+  done
+}
+source_is "$SHA" \
+  && same_files "$SHA" "$REL" 15 $(git -C "$SRC" ls-tree -r --name-only "$SHA" -- \
+       tide_app.py __init__.py src conf/start_app.sh conf/ecosystem.config.js) \
+  && "$SRC/conf/replace_runtime_files.sh" verify-backup --work "$WORK" \
+  && same_files "$OLD_SHA" "$WORK/backup" 6 $("$SRC/conf/replace_runtime_files.sh" manifest) \
+  && "$SRC/conf/pm2_restart_check.sh" --daemon-only --pm2-home /home/odbadmin/.pm2 \
+  && "$SRC/conf/pm2_app_lifecycle.sh" status --name tide | grep '^online ' \
+  && echo "OK state: v0.3.6 is live, the backups are v0.3.5, PM2 and tide are up"
+```
+
+   Without `OK state`, stop and report. The daemon must still be 5.4.2 (step 2 of
+   "v0.3.5 setup and checks").
+
+2. Take the baseline of the other services, as before a deployment.
+3. Right before the recovery, make sure that `/api/tide/const` is in the cache.
+   `checks recovered-cache` wants a `HIT` for
+   `https://eco.odb.ntu.edu.tw/api/tide/const?lon=123.124&lat=23.241&constituent=m2&mode=object`,
+   as proof that the purge spared it. During a deployment `checks prime` has just
+   stored that reply; later it may have expired. This sends the very request of
+   that check, at most three times:
+
+```bash
+const_hit() {
+  /home/odbadmin/.pyenv/versions/py311/bin/python -I -B -c '
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from tide_rollout_checks import Failed, const
+try:
+    for request in range(3):
+        if request:
+            time.sleep(5)
+        reply = const()
+        print(f"{reply.name}: cache {reply.cache}")
+        if reply.cache == "HIT":
+            print("OK const: HIT")
+            sys.exit(0)
+    print("FAIL const: no HIT in 3 requests", file=sys.stderr)
+except Failed as exc:
+    print(f"FAIL const: {exc}", file=sys.stderr)
+sys.exit(1)
+' "$SRC/conf"
+}
+const_hit
+```
+
+   Without `OK const`, stop and report: no further requests, no purge of
+   `/api/tide/const`, no change of nginx. Do not use `checks prime` for this: it
+   wants the values of v0.3.5 and must fail while v0.3.6 is live.
+
+4. Run the recovery, the purge, and `checks recovered-cache` below without a
+   pause.
+
+**The recovery.** It has been rehearsed on VM24 with dummy apps and has never run
+in production.
 
 ```bash
 tide_release recover \
@@ -644,10 +763,13 @@ tide_release recover \
 ```
 
 The states it handles are those in the table of "v0.3.5 recovery", with
-v0.3.5 as the old version and six files. If it refuses or fails, stop and
-report: run no `pm2` command and copy no file by hand.
+v0.3.5 as the old version and six files. If it refuses or fails, or a check
+chained after it fails, stop and report, also where that table says to run it
+again: run no `pm2` command and copy no file by hand.
 
-If v0.3.6 has served any request, its replies are in the cache, too. The owner
+If v0.3.6 has served any request, its replies are in the cache, too: after the
+2026-12-30 deployment that is always so. After a reboot `/run` is empty: the
+owner then installs and checks the root-owned copy again first. The owner
 runs the same `purge` command again, and then:
 
 ```bash
@@ -657,7 +779,19 @@ checks recovered-cache
 
 It wants the values, labels, and events of v0.3.5 twice, for the fixed URLs of
 `/api/tide` and the forecast: first `MISS` or `HIT`, then `HIT`. It does not ask
-for `no-store`, which v0.3.5 does not send.
+for `no-store`, which v0.3.5 does not send. Its last check is the `HIT` of
+`/api/tide/const`.
+
+**If only that last check fails.** The line is then
+`FAIL recovered-cache: /api/tide/const?...: cache MISS, expected HIT` (or
+`EXPIRED`, `STALE`, `UPDATING` instead of `MISS`). Every value of v0.3.5 has
+passed by then, so with `OK recover` and `OK recovered` the recovery itself has
+succeeded: the cached reply expired or was dropped in the meantime. Do not
+recover, deploy, or purge again because of it. Run `const_hit` (step 3 above) and
+`checks recovered-cache` once more each and report both results. An `OK` then
+shows that the cache works, not that the purge had spared the first entry. Any
+other `FAIL recovered-cache` is a failed check: stop, report, and do not switch
+versions either.
 
 v0.3.5 caches "current time" replies again; that is its known behavior. A later
 deployment of v0.3.6 starts from the beginning, with a new `WORK` and another
@@ -670,8 +804,8 @@ This rollout ran on 2026-12-29 at
 canary, and every completion check passed, `tide` was down for about 15 s, and
 no recovery was needed. The evidence is in
 `dev_tpxo10/deployment/2026-12-29_v035_longitude.md`. The procedure below is
-kept for audit, and its recovery section applies while v0.3.5 is live: `SHA`
-is the commit above, and `WORK` is
+kept for audit. Do not use its recovery section while v0.3.6 is live; see
+"v0.3.6 recovery". Its `SHA` was the commit above, and its `WORK`
 `/home/odbadmin/tmp/tide-v035-deploy-20261229T132240`.
 
 v0.3.5 changes how longitudes select grid cells (see `change_log.md`); the
@@ -846,12 +980,12 @@ It never writes a file while `tide` runs. If it refuses for any other reason,
 or fails, stop and report to the owner: run no `pm2` command and copy no file
 by hand, even if an error of an inner script names a `restore` command.
 
-Once v0.3.6 is live, this recovery no longer applies: this checkout's script
+Now that v0.3.6 is live, this recovery no longer applies: this checkout's script
 knows five files, not the sixth, and refuses before the stop. Use "v0.3.6
 recovery" and never the `WORK` of this rollout.
 
-Now that v0.3.5 is live, "v0.3.4 recovery"
-below no longer applies as written: its contained version would replace only
+Since v0.3.5, "v0.3.4 recovery"
+below no longer applies as written either: its contained version would replace only
 three of the five files. Closing `jsonsrc` again would need its own change.
 
 ## v0.3.4 rollout: jsonsrc without remote URLs (deployed 2026-12-28)
@@ -860,8 +994,8 @@ This rollout ran on 2026-12-28 at
 `680ec33942928dc383dba2a05c2b5866dd323e66`. Both suites, both canaries, and
 every completion check passed, and no recovery was needed. The evidence is in
 `dev_tpxo10/deployment/2026-12-28_v034_jsonsrc.md`. The procedure below is
-kept for audit. Do not use its recovery section while v0.3.5 is live; see
-"v0.3.5 recovery".
+kept for audit. Do not use its recovery section while v0.3.5 or later is live;
+see "v0.3.6 recovery".
 
 v0.3.4 removes remote URL input from `/api/tide/const` `jsonsrc`; the API
 version stays v1.1.0. Only `tide_app.py` changes. The other two manifest
@@ -3359,5 +3493,12 @@ Check its log and cron mail.
   5.4.2 never runs it, so it is dead configuration whose broad `tide_app`
   kill pattern would matter only under a PM2 version that did. Until then,
   the Zarr run sheet's preflight B requires the daemon to be 5.4.2.
+- `conf/tide_cache_purge.py` never closes the directory it opens in `main()`: ten
+  calls of `main(["preview"])` in one Python process leave ten descriptors open.
+  **Not fixed; for a later change.** The command runs once per process, and the
+  system closes everything when it ends, so the purge of 2026-12-30 was not
+  affected. The later change should close the directory in a `finally` and test
+  that no descriptor is left after a success, a failure, and repeated calls. It
+  changes the tool's hash, which the runbook pins.
 - Clean up merged branches and VM24 temporary directories once the above is
   settled.

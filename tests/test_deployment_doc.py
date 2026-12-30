@@ -6,6 +6,7 @@ must parse, production smoke comparisons go through the public 443 frontend
 is never disabled, and PM2 dummy configs under /home/odbadmin/tmp are .cjs
 (that tree is in ES module scope).
 """
+import hashlib
 import os
 import re
 import shutil
@@ -2255,7 +2256,13 @@ def test_dask_client_removal_rollout_is_scoped_and_records_deployment():
     assert "`conf/start_app.sh`" in old and "`src/dask_client_manager.py`" in old
 
 
-def test_v035_release_status_is_current_in_maintainer_docs():
+V036_DOC = DEPLOY_DIR / "2026-12-30_v036_query_time.md"
+V036_SUMS = DEPLOY_DIR / "2026-12-30_v036_query_time.sha256"
+V036, V035 = "8b8b401077d7a89882b02f15c4ad65b20013b182", "4ec98e01d32760527e5fcdf416941e2256619deb"
+V036_WORK = "/home/odbadmin/tmp/tide-v036-deploy-20261230T075258"
+
+
+def test_v036_release_status_is_current_in_maintainer_docs():
     changelog = (DOC.parents[1] / "change_log.md").read_text()
     agents = (DOC.parents[1] / "AGENTS.md").read_text()
     workspace = (DOC.parent / "README.md").read_text()
@@ -2263,11 +2270,115 @@ def test_v035_release_status_is_current_in_maintainer_docs():
     assert "#### ver 0.3.3 / API v1.1.0 (production deployed 2026-11-09)" in changelog
     assert "#### ver 0.3.4 / API v1.1.0 (production deployed 2026-12-28)" in changelog
     assert "#### ver 0.3.5 / API v1.1.0 (production deployed 2026-12-29)" in changelog
-    assert "production runtime is v0.3.5 / API v1.1.0, deployed on 2026-12-29" in _flat(agents)
-    assert "deployed on 2026-11-09" in agents
-    assert "not yet deployed" not in agents
-    assert "production now runs v0.3.5 / API v1.1.0" in workspace
+    assert "#### ver 0.3.6 / API v1.1.0 (production deployed 2026-12-30)" in changelog
+    assert "production runtime is v0.3.6 / API v1.1.0, deployed on 2026-12-30 from `8b8b401`" in _flat(agents)
+    assert "recovery target is v0.3.5 (`4ec98e0`)" in _flat(agents)
+    assert "v0.3.3 (deployed on 2026-11-09)" in _flat(agents)
+    assert "production now runs v0.3.6 / API v1.1.0" in workspace
+    head = _flat(TEXT[:TEXT.index("## Current Production Layout")])
+    assert f"merge commit `{V036}`): deployed to production on 2026-12-30" in head
+    layout = _flat(TEXT[TEXT.index("## Current Production Layout"):TEXT.index("## Cutover Summary")])
+    assert "Code: v0.3.6 since 2026-12-30, commit `8b8b401`" in layout
+    for text in (changelog, agents, workspace, TEXT):
+        assert not re.search(r"not (yet deployed|deployed yet)", _flat(text))
     assert "Deployment to VM24 is not part of this workspace" not in workspace
+
+
+def _v036_section():
+    return TEXT[TEXT.index("## v0.3.6 rollout"):TEXT.index("## v0.3.5 rollout")]
+
+
+def test_v036_recovery_is_the_valid_one_and_has_what_it_needs():
+    section = _flat(_v036_section())
+    assert V036 in section and f"WORK={V036_WORK}" in section and V036_DOC.name in section
+    assert f"OLD_SHA={V035}" in section
+    manifest = subprocess.run(["bash", str(DOC.parents[1] / "conf" / "replace_runtime_files.sh"), "manifest"],
+                              check=True, capture_output=True, text=True).stdout.split()
+    assert len(manifest) == 6 and {f"{V036_WORK}/backup/{f}" for f in manifest} <= set(_v036_sums())
+    for older in ("## v0.3.5 rollout", "## v0.3.4 rollout"):    # their own recovery sections are history
+        assert 'see "v0.3.6 recovery".' in _flat(TEXT[TEXT.index(older):][:1500]), older
+
+
+def test_the_hidy_proxy_is_checked_only_for_what_hidy_uses():
+    section = _v036_section()
+    hidy = _flat(section[section.index("**Hidy proxy.**"):section.index("**Expected in the nginx error log**")])
+    assert "only `/api/tide` is checked through it" in hidy
+    for query in ("a fixed time", "a time range", "no `start`"):
+        assert f"| {query}" in hidy, query
+    assert ("Check `/api/tide/forecast`, `/api/tide/const`, and OpenAPI directly on 443, "
+            "where nothing asked for above is relaxed.") in hidy
+    assert "Do not count that as a pass" in hidy
+    assert "same four Tide queries" not in section
+
+
+def test_the_open_descriptor_of_the_purge_tool_is_left_for_later():
+    items = _flat(TEXT[TEXT.index("## Open Operational Items"):])
+    [item] = [i for i in items.split(" - ") if i.startswith("`conf/tide_cache_purge.py`")]
+    assert "**Not fixed; for a later change.**" in item and "`finally`" in item
+    record = _flat(V036_DOC.read_text())
+    assert "VM24's error message was not kept, so the cause there is inferred, not recorded" in record
+    assert "The tool was not changed." in record
+    # The deployed tool: the hash in the runbook is still that of the file.
+    tool = (DOC.parents[1] / "conf" / "tide_cache_purge.py").read_bytes()
+    assert hashlib.sha256(tool).hexdigest() in _v036_section()
+
+
+def test_agents_does_not_send_every_failure_to_recovery():
+    agents = _flat((DOC.parents[1] / "AGENTS.md").read_text())
+    rules = agents[agents.index("decides about a failure:"):agents.index("If `recover` refuses or fails")].split(" - ")[1:]
+    assert len(rules) == 5
+    assert "no `recover`" in rules[0] and "run `recover` with the same `WORK`" in rules[2]
+    assert "no `NEXT` line" in rules[1] and "unknown" in rules[1] and "no `recover`" in rules[1]
+    assert "purge or `checks cache`" in rules[3] and "do not switch versions" in rules[3]
+    assert "new authorization" in rules[4]
+
+
+def _v036_sums():
+    sums = {}
+    for line in V036_SUMS.read_text().splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  (/home/odbadmin/(?:tmp/tide-v036-|python/tide_tpxo10_atlas_v2/)\S+)", line)
+        assert match and match.group(2) not in sums, line
+        sums[match.group(2)] = match.group(1)
+    return sums
+
+
+def test_v036_evidence_agrees_with_its_hash_list():
+    text, sums = V036_DOC.read_text(), _v036_sums()
+    assert f"lists {len(sums)} files" in _flat(text)
+    rows = dict((f, (before, after)) for f, before, after in
+                re.findall(r"^\| `(\S+\.py)` \| `([0-9a-f]{64})` \| `([0-9a-f]{64})` \|$", text, flags=re.M))
+    assert set(rows) == {"src/model_utils.py", "src/tide_forecast.py", "tide_app.py"}
+    earlier = (DEPLOY_DIR / "2026-12-29_v035_longitude.md").read_text()
+    for f, (before, after) in rows.items():
+        assert sums[f"{V036_WORK}/backup/{f}"] == before
+        assert sums[f"/home/odbadmin/python/tide_tpxo10_atlas_v2/{f}"] == after != before
+        assert f == "src/model_utils.py" or f"| `{before}` |" in earlier    # what v0.3.5 put there
+    run = "/home/odbadmin/tmp/tide-v036-run"
+    before, after = (sums[f"{run}-closed/steps.{when}-close.log"] for when in ("before", "after"))
+    assert before != after
+    for name in (f"{run}/SHA256SUMS", f"{run}-closed/SHA256SUMS.final"):
+        assert f"`{sums[name]}`" in text, name
+    assert not re.search(r"-----BEGIN|(?i:\b(password|passwd|token|secret)\s*[=:]\s*\S)", text)
+
+
+def test_v036_evidence_keeps_its_limits():
+    flat = _flat(V036_DOC.read_text())
+    for must in (
+        V036, V035, "1855 passed, 0 failed, 0 skipped",
+        "reused, not run again at `8b8b401`",
+        "ten runs planned: not completed.",
+        "What users of the public HTTPS frontend experienced was not measured directly.",
+        "never got as far as an HTTP reply",
+        "`RESULT hidy checks=15 failures=1`", "`NOT VERIFIED`",
+        "so whether it was refused then is not known",
+        "not its user interface",
+        "nginx's error log was not looked at.",
+        "`recover` has been rehearsed with dummy apps, never run in production.",
+        "No recovery ran. No tag was created.",
+    ):
+        assert must in flat, must
+    for endpoint in ("`/api/tide/forecast`", "`/api/tide/const`", "OpenAPI"):
+        assert f"| {endpoint} | PASS | HTTP 400 | not used by Hidy |" in flat, endpoint
 
 
 def test_dask_client_removal_deployment_evidence_is_complete_and_pinned():

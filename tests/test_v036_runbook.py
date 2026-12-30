@@ -24,7 +24,7 @@ STORE = ROOT / "data" / "tpxo10.zarr"
 TEXT = (ROOT / "dev_tpxo10" / "DEPLOYMENT_VM24.md").read_text()
 SECTION = TEXT[TEXT.index("## v0.3.6 rollout"):TEXT.index("## v0.3.5 rollout")]
 BLOCKS = re.findall(r"^```bash\n(.*?)^```", SECTION, flags=re.S | re.M)
-SETUP, CANARY, INSTALL_DIR, INSTALL, HASH, PREVIEW, PRIME, DEPLOY, PURGE, ACCEPT, RECOVERY, RECOVERED = BLOCKS
+SETUP, CANARY, INSTALL_DIR, INSTALL, HASH, PREVIEW, PRIME, DEPLOY, PURGE, ACCEPT, STATE, CONST, RECOVERY, RECOVERED = BLOCKS
 STUB = '#!/bin/bash\necho "$(basename "$0") $*" >> "$LOG"\ncase " $FAIL " in *" $(basename "$0") "*) exit 1 ;; esac\n'
 LOG_CHECKS = 'checks() { echo "checks $*" >> "$LOG"; }'
 PYTHON = "/home/odbadmin/.pyenv/versions/py311/bin/python"
@@ -55,7 +55,7 @@ class Sandbox:
     def run(self, code, fail="", after_setup=LOG_CHECKS):
         self.log.write_text("")
         script = "\n".join([f"SHA={self.sha}", SETUP, after_setup, code]).replace("/home/odbadmin/tmp", str(self.home))
-        assert script.count(PYTHON) == 1
+        assert PYTHON in script
         script = script.replace(PYTHON, sys.executable)
         r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60, env=dict(
             os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", LOG=str(self.log), FAIL=fail))
@@ -132,6 +132,128 @@ def test_the_purge_follows_the_checks_and_comes_before_the_acceptance():
     assert (PRIME, ACCEPT, RECOVERED) == ("PRIMED=\nchecks prime && PRIMED=$SHA\n", "sleep 35\nchecks cache\n", "sleep 35\nchecks recovered-cache\n")
     assert CANARY.endswith("&& checks time 8041\n")
     assert "same `purge` command again" in SECTION[SECTION.index(RECOVERY):SECTION.index(RECOVERED)]
+
+
+@pytest.fixture
+def later(box, tmp_path):
+    """v0.3.6 is live and v0.3.5 is to come back: run(change) runs STATE after
+    `change`, a shell command with $REL, $WORK, and the stubs in $SRC/conf."""
+    def git(*args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=box.src, check=True,
+                              capture_output=True, text=True).stdout.strip()
+    manifest = subprocess.run(["bash", str(ROOT / "conf" / "replace_runtime_files.sh"), "manifest"],
+                              check=True, capture_output=True, text=True).stdout.split()
+    files = [f for f in subprocess.run(["git", "ls-files", "tide_app.py", "__init__.py", "src", "conf/start_app.sh",
+                                        "conf/ecosystem.config.js"], cwd=ROOT, check=True, capture_output=True,
+                                       text=True).stdout.split()]
+    assert len(files) == 15 and len(manifest) == 6 and set(manifest) < set(files)
+    shutil.copy(ROOT / "conf" / "replace_runtime_files.sh", box.src / "conf")
+    for name, output in (("pm2_restart_check.sh", "OK daemon-only"), ("pm2_app_lifecycle.sh", "${STATUS:-online 7 1}")):
+        (box.src / "conf" / name).write_text(STUB + f'echo "{output}"\n')
+        (box.src / "conf" / name).chmod(0o755)
+    rel, work, commits = tmp_path / "rel", tmp_path / "work", []
+    for version, target, copied in (("old", work / "backup", manifest), ("new", rel, files)):
+        for f in files:
+            (box.src / f).parent.mkdir(exist_ok=True)
+            (box.src / f).write_text("" if f == "src/__init__.py" else f"{version if f in manifest else 'same'} {f}\n")
+        git("add", "-A")
+        git("commit", "-qm", version)
+        commits.append(git("rev-parse", "HEAD"))
+        for f in copied:
+            (target / f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(box.src / f, target / f)
+    (work / "backup.sha256").write_text("".join(
+        f"{hashlib.sha256((work / 'backup' / f).read_bytes()).hexdigest()}  {f}\n" for f in manifest))
+    box.src = box.src.rename(box.home / f"tide-v036-{commits[1]}")
+    box.sha = commits[1]
+    first, rest = STATE.split("\n", 1)
+    assert first == "WORK=/home/odbadmin/tmp/tide-v036-deploy-20261230T075258"
+
+    def run(change="", fail=""):
+        return box.run(f"OLD_SHA={commits[0]} REL={rel} WORK={work}\n{change}\n{rest}", fail)
+    return run
+
+
+def test_going_back_later_starts_with_a_look_that_changes_nothing(box, later):
+    r, log = later()
+    assert r.returncode == 0 and r.stdout.splitlines()[-1].startswith("OK state: "), r.stderr
+    assert [line.split()[:2] for line in log] == [["pm2_restart_check.sh", "--daemon-only"], ["pm2_app_lifecycle.sh", "status"]]
+    assert subprocess.run(["git", "status", "--porcelain"], cwd=box.src, capture_output=True, text=True).stdout == ""
+
+
+@pytest.mark.parametrize("change, fail", [
+    ('echo x >> "$REL/src/config.py"', ""),                         # production is neither version
+    ('cp "$WORK/backup/tide_app.py" "$REL/"', ""),                  # half of it is v0.3.5
+    ('echo x >> "$REL/src/__init__.py"', ""),
+    ('echo x >> "$WORK/backup/tide_app.py"', ""),                   # a backup is damaged
+    ('printf "" > "$WORK/backup.sha256"', ""),
+    ("OLD_SHA=$SHA", ""),                                           # the backups are of another version
+    ('echo x > "$SRC/untracked"', ""),
+    ("", "pm2_restart_check.sh"), ("", "pm2_app_lifecycle.sh"), ('export STATUS="stopped 0 1"', "")])
+def test_any_doubt_about_the_state_ends_the_look(later, change, fail):
+    r, log = later(change, fail)
+    assert r.returncode != 0 and "OK state" not in r.stdout
+    if fail == "pm2_restart_check.sh":                              # an unhealthy daemon: no pm2 command
+        assert len(log) == 1
+
+
+# ---------- when to recover ----------
+
+def _situations():
+    """{first cell: second cell} of the table that decides about a failure."""
+    recovery = SECTION[SECTION.index("### v0.3.6 recovery"):]
+    rows = re.findall(r"^\| (.+?) \| (.+) \|$", recovery[:recovery.index("**Going back later.**")], flags=re.M)
+    return dict(rows[1:])
+
+
+def _then(*words):
+    found = [then for situation, then in _situations().items() if all(word in situation for word in words)]
+    assert len(found) == 1, words
+    return found[0]
+
+
+def test_only_a_failure_of_the_deployment_itself_leads_to_a_recovery():
+    assert [then for then in _situations().values() if then.startswith("**Recover**")] == [_then("After the stop")]
+    core = next(s for s in _situations() if s.startswith("After the stop"))
+    assert "HTTPS smoke" in core and "`checks time 443`" in core and "purge" not in core and "checks cache" not in core
+    assert "same shell" in _then("After the stop") and "`WORK` of this attempt" in _then("After the stop")
+    assert "daemon is healthy" in _then("After the stop")
+    for words in (("Before the stop",), ("Only the purge or `checks cache`", "`OK time`"), ("by hand",)):
+        assert _then(*words).startswith("**No recovery.**"), words
+    assert "no `pm2` command and copy no file" in _then("daemon", "backups", "refuses or fails")
+    assert "new authorization" in _then("deployment is over")
+
+
+def test_a_missing_next_line_is_an_unknown_state_and_not_a_refusal():
+    """A killed script may print nothing although tide is already stopped."""
+    unknown = _then("no `NEXT` line")
+    assert "unknown" in unknown and "no recovery" in unknown and "owner decides" in unknown
+    before = next(s for s in _situations() if s.startswith("Before the stop"))
+    assert "for certain" in before and "no `NEXT`" not in before
+    recovery = SECTION[SECTION.index("### v0.3.6 recovery"):]
+    look = recovery[recovery.index("**A missing `NEXT` line"):recovery.index("**Going back later.**")]
+    assert "not assume that v0.3.5 still runs" in " ".join(look.split())
+    order = [look.index(what) for what in ("--daemon-only", "status --name tide", "runtime\nfiles", "verify-backup", "log of `tide`")]
+    assert order == sorted(order)                       # the pm2 command only after the daemon was seen
+    assert "tide_release" not in look and "```" not in look
+
+
+def test_the_script_says_which_side_of_the_stop_it_is_on():
+    """The table tells the two apart by the NEXT line of conf/tide_stop_first.sh."""
+    script = (ROOT / "conf" / "tide_stop_first.sh").read_text()
+    assert "NEXT: tide was not stopped and nothing was changed." in script
+    assert "NEXT: tide may be stopped. Run '$0 recover'" in script
+
+
+def test_going_back_later_needs_its_own_steps_in_this_order():
+    recovery = SECTION[SECTION.index("### v0.3.6 recovery"):]
+    order = [recovery.index(block) for block in (STATE, CONST, RECOVERY, RECOVERED)]
+    assert order == sorted(order)
+    before = recovery[recovery.index("**Going back later.**"):recovery.index(RECOVERY)]
+    assert before.index("owner has authorized") < before.index(STATE)
+    for block in (STATE, CONST, RECOVERY, RECOVERED):
+        assert "checks prime" not in block and "tide_cache_purge" not in block
+    assert "Do not use `checks prime` for this" in before
 
 
 # ---------- the HTTP checks ----------
@@ -296,6 +418,49 @@ def test_the_whole_rollout_and_its_recovery(nginx, check):
     failed(check(RECOVERED), "expected -13.352")
     nginx.purge()
     passed(check(RECOVERED), "recovered-cache")
+
+
+def test_const_is_made_a_hit_before_going_back_later(nginx, check):
+    """The baseline is the very request of recovered-cache; prime cannot give it."""
+    nginx.version = "v0.3.6"
+    failed(check(PRIME), "expected -13.352")
+    nginx.cache.clear()                                         # /const has expired since the deployment
+    r = check(CONST)
+    passed(r, "const")
+    [stored] = nginx.cache
+    assert f"https://eco.odb.ntu.edu.tw{stored}`" in SECTION
+    assert [line for line in r.stdout.splitlines() if "cache" in line] == [f"{stored}: cache MISS", f"{stored}: cache HIT"]
+    nginx.version = "v0.3.5"
+    nginx.purge()
+    passed(check(RECOVERED), "recovered-cache")
+
+
+def test_the_const_baseline_gives_up_after_three_requests(nginx, check):
+    nginx.version, asked = "v0.3.6", []
+    for status in ("MISS", "STALE", None):
+        asked.clear()
+        nginx.report = lambda path, _: asked.append(path) or status
+        failed(check(CONST.replace("time.sleep(5)", "pass")), "no HIT in 3 requests")
+        assert len(asked) == 3
+    nginx.report = None
+    nginx.cache.clear()
+    nginx.tamper = lambda path, headers, body: {**body, "z_m2_amp": [None]}
+    failed(check(CONST), "z_m2_amp is not a plausible number")
+
+
+def test_an_expired_const_is_told_from_a_failed_recovery(nginx, check):
+    """/const comes last: if only it fails, every value of v0.3.5 has passed."""
+    passed(check("checks prime\n" + RECOVERED), "recovered-cache")
+    for path in [p for p in nginx.cache if "/const" in p]:
+        del nginx.cache[path]
+    r = check(RECOVERED)
+    failed(r, "cache MISS, expected HIT")
+    assert r.stderr.startswith("FAIL recovered-cache: /api/tide/const?")
+    nginx.version = "v0.3.6"                                    # a real failure names another URL
+    nginx.purge()
+    r = check(RECOVERED)
+    failed(r, "expected -13.352")
+    assert "/api/tide/const" not in r.stderr
 
 
 def test_the_canary_must_send_both_headers(nginx, check):
