@@ -127,11 +127,18 @@ A deployment is complete only when the script printed `OK stop-first deploy`,
 the HTTPS smoke and `checks time 443` chained after it passed, the owner has
 purged Tide's nginx cache, `checks cache` passed, and no other service changed.
 Dask is not part of it: do not start, stop, or check Dask for a Tide
-deployment. If the script fails after the stop, or a check chained after it
-fails, run `recover` with the same `WORK`. If only the purge or `checks cache`
-fails, follow the runbook and report; do not switch versions over it. If
-`recover` refuses or fails, or the PM2 daemon is missing or unhealthy, stop
-and report to the owner: run no `pm2` command (a `pm2` CLI that cannot reach a
+deployment. The table in the runbook's "v0.3.6 recovery" decides about a failure:
+
+- before the stop: stop, no `recover`;
+- after the stop, in the script, the HTTPS smoke, or `checks time 443`: run
+  `recover` with the same `WORK`, if the PM2 daemon is healthy;
+- only in the purge or `checks cache`: report; do not switch versions over it;
+- once the deployment is over: `recover` only with a new authorization by the
+  owner, after "Going back later" in that section. That a runbook describes a
+  recovery is never an authorization to run it.
+
+If `recover` refuses or fails, the state of the backups is unknown, or the PM2
+daemon is missing or unhealthy, stop and report to the owner: run no `pm2` command (a `pm2` CLI that cannot reach a
 daemon starts one) and write no release file. `pm2_restart_check.sh
 --daemon-only` and `ps` are safe for a read-only look. `recover` was rehearsed
 on VM24 with the real PM2 5.4.2 and dummy apps; it has never run in production.

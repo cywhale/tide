@@ -6,6 +6,7 @@ must parse, production smoke comparisons go through the public 443 frontend
 is never disabled, and PM2 dummy configs under /home/odbadmin/tmp are .cjs
 (that tree is in ES module scope).
 """
+import hashlib
 import os
 import re
 import shutil
@@ -2308,6 +2309,27 @@ def test_the_hidy_proxy_is_checked_only_for_what_hidy_uses():
             "where nothing asked for above is relaxed.") in hidy
     assert "Do not count that as a pass" in hidy
     assert "same four Tide queries" not in section
+
+
+def test_the_open_descriptor_of_the_purge_tool_is_left_for_later():
+    items = _flat(TEXT[TEXT.index("## Open Operational Items"):])
+    [item] = [i for i in items.split(" - ") if i.startswith("`conf/tide_cache_purge.py`")]
+    assert "**Not fixed; for a later change.**" in item and "`finally`" in item
+    record = _flat(V036_DOC.read_text())
+    assert "VM24's error message was not kept, so the cause there is inferred, not recorded" in record
+    assert "The tool was not changed." in record
+    # The deployed tool: the hash in the runbook is still that of the file.
+    tool = (DOC.parents[1] / "conf" / "tide_cache_purge.py").read_bytes()
+    assert hashlib.sha256(tool).hexdigest() in _v036_section()
+
+
+def test_agents_does_not_send_every_failure_to_recovery():
+    agents = _flat((DOC.parents[1] / "AGENTS.md").read_text())
+    rules = agents[agents.index("decides about a failure:"):agents.index("If `recover` refuses or fails")].split(" - ")[1:]
+    assert len(rules) == 4
+    assert "no `recover`" in rules[0] and "run `recover` with the same `WORK`" in rules[1]
+    assert "purge or `checks cache`" in rules[2] and "do not switch versions" in rules[2]
+    assert "new authorization" in rules[3]
 
 
 def _v036_sums():
