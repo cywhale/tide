@@ -1,4 +1,4 @@
-#### ver 0.3.6 / API v1.1.0 (not yet deployed) Compute tides at the requested UTC time
+#### ver 0.3.6 / API v1.1.0 (production deployed 2026-12-30) Compute tides at the requested UTC time
 
     -- `/api/tide` predicts for the time asked. Before, minutes, seconds, and offsets were only copied to the output: 06:10 and 14:00+08:00 had the values of 06:00 and 14:00 UTC. Queries at whole UTC hours return the same values as v0.3.5.
     -- An omitted `start` is the current UTC time; before, it was the server's local time labeled as UTC. A time of day alone is on the current UTC date. `start` and `end` use the same current time.

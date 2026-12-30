@@ -102,13 +102,13 @@ Operator details, rollback commands, and their verification status live in
 `/home/odbadmin/python/conf/DASK_TLS_RUNBOOK.md` is kept as history and for a
 possible later restoration of Dask.
 
-The production runtime is v0.3.5 / API v1.1.0, deployed on 2026-12-29
-(PR #17: circular longitude selection). Its recovery target is v0.3.4,
-deployed on 2026-12-28 (PR #15: `jsonsrc` takes inline JSON only). Never go
-back to v0.3.3 (deployed on 2026-11-09) or earlier: they fetch remote URLs.
+The production runtime is v0.3.6 / API v1.1.0, deployed on 2026-12-30 from
+`8b8b401` (PR #20: exact query times). Its recovery target is v0.3.5
+(`4ec98e0`), deployed on 2026-12-29. Never go below v0.3.4: v0.3.3 (deployed on
+2026-11-09) and earlier fetch remote URLs from `jsonsrc`.
 
-Deploy and recover v0.3.5 only with `conf/tide_stop_first.sh deploy|recover`,
-run from the merged checkout as in the v0.3.5 section of
+Deploy and recover only with `conf/tide_stop_first.sh deploy|recover`, run from
+the merged checkout of that release as in the v0.3.6 section of
 `dev_tpxo10/DEPLOYMENT_VM24.md`, after the canary passed. It stops `tide` and
 no other app, replaces the files, and starts it, because a running `--reload`
 worker can mix old and new modules. It checks everything it relies on before
@@ -116,25 +116,29 @@ the stop; if it refuses, nothing has changed. The scripts it uses are not
 deployment steps of their own:
 
 - `conf/replace_runtime_files.sh` backs up, replaces, and restores the files
-  in its `MANIFEST`. Never run it while `tide` runs. A changed runtime module
-  must be in `MANIFEST`; it cannot add a file the release does not have.
+  in its `MANIFEST`, six since v0.3.6. Never run it while `tide` runs. A
+  changed runtime module must be in `MANIFEST`; it cannot add a file the
+  release does not have.
 - `conf/pm2_app_lifecycle.sh` does the PM2 stop and the stopped -> start.
-- `conf/pm2_restart_check.sh` is not part of a v0.3.5 deployment. Earlier
+- `conf/pm2_restart_check.sh` is not part of such a deployment. Earlier
   rollouts used it; their sections in the runbook are history.
 
 A deployment is complete only when the script printed `OK stop-first deploy`,
-the HTTPS smoke and `seam_checks` chained after it passed, and no other
-service changed. Dask is not part of it: do not start, stop, or check Dask for
-a Tide deployment. If a check fails, run `recover` with the same `WORK`. If
+the HTTPS smoke and `checks time 443` chained after it passed, the owner has
+purged Tide's nginx cache, `checks cache` passed, and no other service changed.
+Dask is not part of it: do not start, stop, or check Dask for a Tide
+deployment. If the script fails after the stop, or a check chained after it
+fails, run `recover` with the same `WORK`. If only the purge or `checks cache`
+fails, follow the runbook and report; do not switch versions over it. If
 `recover` refuses or fails, or the PM2 daemon is missing or unhealthy, stop
 and report to the owner: run no `pm2` command (a `pm2` CLI that cannot reach a
 daemon starts one) and write no release file. `pm2_restart_check.sh
 --daemon-only` and `ps` are safe for a read-only look. `recover` was rehearsed
 on VM24 with the real PM2 5.4.2 and dummy apps; it has never run in production.
 
-v0.3.6 (exact query times) is not deployed yet. Its section in the runbook
-replaces the v0.3.5 one when it is: six runtime files instead of five, base
-and recovery target v0.3.5 (`4ec98e0`), and a purge of Tide's nginx cache.
+Through `service.oc.ntu.edu.tw`, the frontend proxy of the Hidy viewer, check
+only `/api/tide` (a fixed time, a time range, and the current time): Hidy uses
+nothing else. Check the forecast, const, and OpenAPI directly on 443.
 
 The public frontend caches replies, up to 10 days for a fixed URL. A release
 that changes what a URL returns must therefore end with a purge of Tide's
